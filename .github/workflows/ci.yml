@@ -99,8 +99,10 @@ jobs:
             "--kernel /opt/asm-llm/llm.asm/build/asm-llm-os.elf --port 8099 --ctx 512 --max-tokens 16 --label Qwen3-0.6B")
           python -m pip install -q playwright==1.49.1
           python -m playwright install chromium | Out-Null
-          python tests\chat_ui.py --url http://127.0.0.1:8099 --expect Paris --timeout 1200 --screenshot chat-ui-real.png
+          $env:PYTHONIOENCODING = 'utf-8'
+          cmd /c "python tests\chat_ui.py --url http://127.0.0.1:8099 --expect Paris --timeout 1200 --screenshot chat-ui-real.png > chat-ui.log 2>&1"
           $rc = $LASTEXITCODE
+          Get-Content chat-ui.log -Encoding UTF8
           wsl.exe -d Ubuntu-24.04 -u root --exec pkill -f bridge.py
           Stop-Process -Id $bridge.Id -Force -ErrorAction SilentlyContinue
           exit $rc
@@ -147,7 +149,7 @@ jobs:
         if: always()
         shell: powershell
         run: |
-          foreach ($f in 'smoke1.log', 'smoke2.log', 'smoke3.log', 'bridge-ui.log') {
+          foreach ($f in 'chat-ui.log', 'bridge-ui.log', 'smoke1.log', 'smoke2.log', 'smoke3.log') {
             if (-not (Test-Path $f)) { continue }
             $t = (Get-Content $f -Tail 100 -Encoding UTF8) -join "`n"
             $t = $t.Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')

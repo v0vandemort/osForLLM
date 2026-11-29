@@ -206,7 +206,19 @@ def http(url, token, extra=None):
     if token:
         h["Authorization"] = f"Bearer {token}"
     h.update(extra or {})
-    return urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=60)
+    for attempt in range(4):           # Hugging Face rate limits (429) and hiccups (5xx, network): back off
+        try:
+            return urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=60)
+        except urllib.error.HTTPError as e:
+            if e.code not in (429, 500, 502, 503, 504) or attempt == 3:
+                raise
+            wait = int(e.headers.get("Retry-After") or 0) or 5 * 2 ** attempt
+        except urllib.error.URLError:
+            if attempt == 3:
+                raise
+            wait = 5 * 2 ** attempt
+        say(f"Hugging Face не ответил, повтор через {min(wait, 60)} с")
+        time.sleep(min(wait, 60))
 
 
 def hf_error(e, repo):

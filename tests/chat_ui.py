@@ -16,6 +16,11 @@ import urllib.request
 from playwright.sync_api import expect, sync_playwright
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+for _stream in (sys.stdout, sys.stderr):      # Windows consoles default to cp1252
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
 FAILS = []
 
 
