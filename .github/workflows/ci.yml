@@ -1,0 +1,72 @@
+name: ci
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  linux-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-numpy
+      - name: build is up to date
+        run: python3 build.py && git diff --exit-code dist/
+      - run: python3 tests/test_all.py
+      - run: python3 tests/test_hf_live.py
+
+  real-model-kvm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: [Qwen/Qwen3-0.6B, Qwen/Qwen3-4B]
+    steps:
+      - uses: actions/checkout@v4
+      - name: enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm; nproc; free -g; df -h / /mnt
+      - name: setup.sh (packages, llm.asm + patch, kernel)
+        run: |
+          mkdir -p /tmp/payload && cp src/setup.sh src/bridge.py src/prepare_model.py patches/llm-asm-bigmem.patch /tmp/payload/
+          sudo bash /tmp/payload/setup.sh /tmp/payload
+      - name: real weights under KVM
+        run: sudo bash tests/real_model_kvm.sh "${{ matrix.repo }}" /mnt/models Paris
+
+  windows-smoke:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: parse with Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion
+          $errs = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\dist\asm-llm-magnitude.ps1", [ref]$null, [ref]$errs)
+          if ($errs) { $errs | ForEach-Object { Write-Host "$($_.Extent.StartLineNumber): $($_.Message)" }; exit 1 }
+          'parse ok'
+      - uses: Vampire/setup-wsl@v7
+        with:
+          distribution: Ubuntu-24.04
+          wsl-version: 2
+      - name: one-command run, self-check (Qwen3-0.6B from Hugging Face)
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File dist\asm-llm-magnitude.ps1 `
+            -Source hf -Repo Qwen/Qwen3-0.6B -Distro Ubuntu-24.04 -SmokeTest -Yes -Ctx 512 -MaxTokens 8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Magnitude config written
+        if: always()
+        shell: powershell
+        run: |
+          Get-Content "$env:USERPROFILE\.magnitude\config.json" -ErrorAction SilentlyContinue
+          Get-Command magnitude -ErrorAction SilentlyContinue
+      - name: second run reuses everything (no prompts)
+        shell: powershell
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File dist\asm-llm-magnitude.ps1 -SmokeTest -Yes -Ctx 512 -MaxTokens 8
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

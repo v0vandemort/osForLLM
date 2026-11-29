@@ -32,7 +32,9 @@ param(
   [int]$MaxTokens = 512,
   [string]$Distro = '',
   [switch]$Reconfigure,
-  [switch]$NoMagnitude
+  [switch]$NoMagnitude,
+  [switch]$SmokeTest,          # self-check: run everything, ask the model once via the API, stop, exit 0/1
+  [switch]$Yes                 # accept prompts (WSL memory) without asking
 )
 
 $ErrorActionPreference = 'Stop'
@@ -246,7 +248,7 @@ if ($wslMiB -lt $needMiB) {
   if ($wantGB -gt $maxGB) {
     Warn "На компьютере $hostGB ГБ: модель не помещается в память целиком, веса будут читаться с диска на каждом токене (очень медленно). Лучше выбрать модель поменьше (-Reconfigure)."
   } else {
-    $ans = (Read-Host "Разрешить WSL использовать $wantGB ГБ? Запишу memory=${wantGB}GB в %USERPROFILE%\.wslconfig (копия .bak-asmllm) и выполню 'wsl --shutdown': остановятся все дистрибутивы WSL и Docker Desktop [Y/n]").Trim()
+    $ans = if ($Yes) { 'y' } else { (Read-Host "Разрешить WSL использовать $wantGB ГБ? Запишу memory=${wantGB}GB в %USERPROFILE%\.wslconfig (копия .bak-asmllm) и выполню 'wsl --shutdown': остановятся все дистрибутивы WSL и Docker Desktop [Y/n]").Trim() }
     if ($ans -eq '' -or $ans -match '^[yYдД]') {
       Set-WslMemory $wantGB
       $ErrorActionPreference = 'Continue'; & wsl.exe --shutdown; $ErrorActionPreference = 'Stop'
@@ -330,6 +332,51 @@ W pkill -f 'asm-llm-os.elf' | Out-Null
 Start-Sleep -Milliseconds 300
 if (Test-Port $Port) { Die "порт $Port занят другой программой. Запусти с -Port 8100." }
 
+$bridgeArgs = @('python3', '-u', "$Remote/bin/bridge.py", '--model', $Model,
+  '--kernel', "$Remote/llm.asm/build/asm-llm-os.elf", '--port', "$Port", '--ctx', "$Ctx",
+  '--max-tokens', "$MaxTokens", '--model-id', $ModelId)
+
+if ($SmokeTest) {
+  Say 'самопроверка: запускаю ОС, задаю один вопрос через API, останавливаю'
+  $log = Join-Path $App 'smoke-bridge.log'
+  $bridge = Start-Process -FilePath wsl.exe -PassThru -NoNewWindow -RedirectStandardError $log `
+    -ArgumentList (@('-d', $Distro, '-u', 'root', '--exec') + $bridgeArgs)
+  $ok = $false; $h = $null
+  $deadline = (Get-Date).AddMinutes(30)
+  while ((Get-Date) -lt $deadline -and -not $bridge.HasExited) {
+    try { $h = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 3 } catch { $h = $null }
+    if ($h -and $h.state -eq 'ready') { break }
+    if ($h -and $h.state -eq 'error') { break }
+    Start-Sleep -Seconds 3
+  }
+  try {
+    if ($h -and $h.state -eq 'ready') {
+      Say ("ОС загрузилась за {0} с ({1}, {2} vCPU, ctx {3})" -f $h.boot_s, $h.accel, $h.smp, $h.ctx)
+      $body = @{ model = $ModelId; messages = @(@{ role = 'user'; content = 'What is the capital of France? Answer in one word.' }) } |
+        ConvertTo-Json -Depth 5
+      $t0 = Get-Date
+      $r = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/v1/chat/completions" -Method Post -ContentType 'application/json; charset=utf-8' `
+        -Body ([Text.Encoding]::UTF8.GetBytes($body)) -TimeoutSec 1800
+      $answer = $r.choices[0].message.content
+      Say ("ответ за {0:N1} с: {1}" -f ((Get-Date) - $t0).TotalSeconds, $answer)
+      Say ("токенов: {0}, {1} tok/s" -f $r.usage.completion_tokens, $r.usage.decode_tok_s)
+      $ok = [bool]$answer -and $r.usage.completion_tokens -gt 0
+    } else {
+      Warn ("ОС не поднялась: " + ($(if ($h) { $h.error } else { 'мост не ответил' })))
+    }
+  } catch {
+    Warn "запрос к мосту не прошёл: $($_.Exception.Message)"
+  } finally {
+    W pkill -f "$Remote/bin/bridge.py" | Out-Null
+    Start-Sleep -Seconds 2
+    if (-not $bridge.HasExited) { try { $bridge.Kill() } catch { } }
+    if (Test-Path $log) { Write-Host '--- bridge log (tail) ---'; Get-Content $log -Tail 40 | ForEach-Object { Write-Host $_ } }
+  }
+  if ($ok) { Say 'САМОПРОВЕРКА ПРОЙДЕНА'; exit 0 }
+  Write-Host '[asm-llm] САМОПРОВЕРКА НЕ ПРОЙДЕНА' -ForegroundColor Red
+  exit 1
+}
+
 Start-Job -ArgumentList $Port, $OpenUrl -ScriptBlock {
   param($port, $url)
   for ($i = 0; $i -lt 900; $i++) {
@@ -349,6 +396,5 @@ if ($OpenUrl -like '*10100*') { Say "Magnitude: $OpenUrl -> в списке мо
 Say 'Браузер откроется сам, когда ОС загрузится. Остановить: Ctrl+C'
 Write-Host ''
 
-W python3 -u "$Remote/bin/bridge.py" --model $Model --kernel "$Remote/llm.asm/build/asm-llm-os.elf" `
-  --port $Port --ctx $Ctx --max-tokens $MaxTokens --model-id $ModelId
+W @bridgeArgs
 Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
