@@ -288,6 +288,28 @@ function Test-Port([int]$p) {
   try { return ($c.ConnectAsync('127.0.0.1', $p).Wait(400) -and $c.Connected) } catch { return $false } finally { $c.Close() }
 }
 
+# Add/replace providers.asmllm in Magnitude's config.json, keeping every other key; one-time backup.
+function Merge-MagnitudeConfig([string]$cfgPath, [int]$port, [string]$modelId, [string]$label, [int]$ctx, [int]$maxTok) {
+  New-Item -ItemType Directory -Force -Path (Split-Path $cfgPath) | Out-Null
+  $cfg = New-Object PSObject
+  if (Test-Path $cfgPath) {
+    $raw = Get-Content $cfgPath -Raw -Encoding UTF8
+    if ($raw -and $raw.Trim()) { $cfg = $raw | ConvertFrom-Json }   # throws on broken JSON: caller decides
+    $bak = "$cfgPath.bak-asmllm"
+    if (-not (Test-Path $bak)) { Copy-Item $cfgPath $bak }
+  }
+  if (-not ($cfg.PSObject.Properties.Name -contains 'providers') -or -not $cfg.providers) {
+    $cfg | Add-Member -NotePropertyName providers -NotePropertyValue (New-Object PSObject) -Force
+  }
+  $provider = [ordered]@{
+    displayName = 'Bare-metal Qwen3 (llm.asm)'
+    connection  = [ordered]@{ baseUrl = "http://127.0.0.1:$port/v1"; authentication = @{ type = 'none' } }
+    models      = @{ $modelId = [ordered]@{ displayName = "$label - asm OS"; contextWindow = $ctx; maxOutputTokens = $maxTok } }
+  }
+  $cfg.providers | Add-Member -NotePropertyName asmllm -NotePropertyValue $provider -Force
+  [IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
+}
+
 function Find-Magnitude {
   $cmd = Get-Command magnitude -ErrorAction SilentlyContinue
   if ($cmd) { return $cmd.Source }
@@ -311,28 +333,9 @@ if (-not $NoMagnitude) {
     $mag = Find-Magnitude
   }
 
-  $cfgDir = Join-Path $env:USERPROFILE '.magnitude'
-  $cfgPath = Join-Path $cfgDir 'config.json'
-  New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
-  $cfg = New-Object PSObject
-  if (Test-Path $cfgPath) {
-    $raw = Get-Content $cfgPath -Raw -Encoding UTF8
-    if ($raw -and $raw.Trim()) {
-      try { $cfg = $raw | ConvertFrom-Json } catch { Die "не читается $cfgPath (битый JSON). Исправь или удали файл." }
-    }
-    $bak = "$cfgPath.bak-asmllm"
-    if (-not (Test-Path $bak)) { Copy-Item $cfgPath $bak }
-  }
-  if (-not ($cfg.PSObject.Properties.Name -contains 'providers') -or -not $cfg.providers) {
-    $cfg | Add-Member -NotePropertyName providers -NotePropertyValue (New-Object PSObject) -Force
-  }
-  $provider = [ordered]@{
-    displayName = 'Bare-metal Qwen3 (llm.asm)'
-    connection  = [ordered]@{ baseUrl = "http://127.0.0.1:$Port/v1"; authentication = @{ type = 'none' } }
-    models      = @{ $ModelId = [ordered]@{ displayName = "$Label - asm OS"; contextWindow = $Ctx; maxOutputTokens = $MaxTokens } }
-  }
-  $cfg.providers | Add-Member -NotePropertyName asmllm -NotePropertyValue $provider -Force
-  [IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
+  $cfgPath = Join-Path (Join-Path $env:USERPROFILE '.magnitude') 'config.json'
+  try { Merge-MagnitudeConfig $cfgPath $Port $ModelId $Label $Ctx $MaxTokens }
+  catch { Die "не читается $cfgPath (битый JSON?): $($_.Exception.Message). Исправь или удали файл." }
   Say "Magnitude: провайдер 'asmllm' записан в $cfgPath"
 
   if ($mag) {
