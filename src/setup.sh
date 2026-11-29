@@ -64,7 +64,7 @@ fi
 say "kernel: $ELF ($(stat -c %s "$ELF") bytes)"
 
 # --- our scripts (LF endings, fresh copy each run)
-for f in bridge.py prepare_model.py; do
+for f in bridge.py prepare_model.py chat.html; do
   tr -d '\r' <"$SRC_DIR/$f" >"$BASE/bin/$f"
 done
 chmod +x "$BASE"/bin/*.py

@@ -14,6 +14,11 @@ jobs:
         run: python3 build.py && git diff --exit-code dist/
       - run: python3 tests/test_all.py
       - run: python3 tests/test_hf_live.py
+      - name: chat UI in a browser (fake OS)
+        run: |
+          python3 -m pip install -q playwright==1.49.1
+          python3 -m playwright install --with-deps chromium >/dev/null
+          python3 tests/chat_ui.py --fake --screenshot chat-ui.png
 
   real-model-kvm:
     runs-on: ubuntu-24.04
@@ -37,14 +42,14 @@ jobs:
           echo "::notice title=disk::$(df -h / /mnt | tail -2 | tr -s ' ' | tr '\n' ';')"
       - name: setup.sh (packages, llm.asm + patch, kernel)
         run: |
-          mkdir -p /tmp/payload && cp src/setup.sh src/bridge.py src/prepare_model.py patches/llm-asm-bigmem.patch /tmp/payload/
+          mkdir -p /tmp/payload && cp src/setup.sh src/bridge.py src/prepare_model.py src/chat.html patches/llm-asm-bigmem.patch /tmp/payload/
           sudo bash /tmp/payload/setup.sh /tmp/payload
       - name: real weights under KVM
         run: sudo bash tests/real_model_kvm.sh "${{ matrix.repo }}" /mnt/models Paris
 
   windows-smoke:
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
       - name: keeps existing user config (config.json, .wslconfig)
@@ -71,38 +76,55 @@ jobs:
           set RC=%ERRORLEVEL%
           type smoke1.log
           exit /b %RC%
-      - name: Magnitude config written
-        if: always()
+      - name: Magnitude is not installed by default
         shell: powershell
         run: |
-          Get-Content "$env:USERPROFILE\.magnitude\config.json" -ErrorAction SilentlyContinue
-          Get-Command magnitude -ErrorAction SilentlyContinue
+          if (Test-Path "$env:USERPROFILE\.magnitude\config.json") { 'config.json exists'; exit 1 }
+          if (Get-Command magnitude -ErrorAction SilentlyContinue) { 'magnitude installed'; exit 1 }
+          'ok: no Magnitude'
       - name: second run reuses everything (no prompts)
-        if: success()
         shell: cmd
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File dist\asm-llm-magnitude.ps1 -SmokeTest -Yes -Ctx 512 -MaxTokens 8 > smoke2.log 2>&1
           set RC=%ERRORLEVEL%
           type smoke2.log
           exit /b %RC%
-      - name: Magnitude chat end-to-end (web UI -> custom provider -> bridge -> bare-metal OS)
-        if: success()
+      - name: built-in chat in a browser, real OS (acceptance D2)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $st = Get-Content "$env:LOCALAPPDATA\asm-llm-magnitude\state.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $bridge = Start-Process wsl.exe -PassThru -NoNewWindow -RedirectStandardError bridge-ui.log -ArgumentList (
+            "-d Ubuntu-24.04 -u root --exec python3 -u /opt/asm-llm/bin/bridge.py --model $($st.model) " +
+            "--kernel /opt/asm-llm/llm.asm/build/asm-llm-os.elf --port 8099 --ctx 512 --max-tokens 16 --label Qwen3-0.6B")
+          python -m pip install -q playwright==1.49.1
+          python -m playwright install chromium | Out-Null
+          python tests\chat_ui.py --url http://127.0.0.1:8099 --expect Paris --timeout 1200 --screenshot chat-ui-real.png
+          $rc = $LASTEXITCODE
+          wsl.exe -d Ubuntu-24.04 -u root --exec pkill -f bridge.py
+          Stop-Process -Id $bridge.Id -Force -ErrorAction SilentlyContinue
+          exit $rc
+      - name: -WithMagnitude installs Magnitude and registers the provider
+        shell: cmd
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File dist\asm-llm-magnitude.ps1 -WithMagnitude -SmokeTest -Yes -Ctx 512 -MaxTokens 8 > smoke3.log 2>&1
+          set RC=%ERRORLEVEL%
+          type smoke3.log
+          type "%USERPROFILE%\.magnitude\config.json"
+          exit /b %RC%
+      - name: (informational) Magnitude web chat lists custom providers?
+        continue-on-error: true
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
           $cfgPath = "$env:USERPROFILE\.magnitude\config.json"
           $cfg = Get-Content $cfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
-          $cfg | Add-Member -NotePropertyName onboarding -NotePropertyValue 'Completed' -Force   # CI only: skip first-run screen
+          $cfg | Add-Member -NotePropertyName onboarding -NotePropertyValue 'Completed' -Force
           [IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
           $st = Get-Content "$env:LOCALAPPDATA\asm-llm-magnitude\state.json" -Raw -Encoding UTF8 | ConvertFrom-Json
           $bridge = Start-Process wsl.exe -PassThru -NoNewWindow -RedirectStandardError bridge-e2e.log -ArgumentList (
             "-d Ubuntu-24.04 -u root --exec python3 -u /opt/asm-llm/bin/bridge.py --model $($st.model) " +
             "--kernel /opt/asm-llm/llm.asm/build/asm-llm-os.elf --port 8099 --ctx 512 --max-tokens 16 --model-id qwen3-asm")
-          for ($i = 0; $i -lt 300; $i++) {
-            try { $h = Invoke-RestMethod http://127.0.0.1:8099/health -TimeoutSec 3; if ($h.state -ne 'booting') { break } } catch { }
-            Start-Sleep 2
-          }
-          "bridge: $($h.state) $($h.error) $($h.accel) $($h.warning)"
           $mag = (Get-Command magnitude -ErrorAction SilentlyContinue).Source
           if (-not $mag) { $mag = "$env:LOCALAPPDATA\Programs\Magnitude CLI\magnitude.exe" }
           $up = $false; try { $up = (Invoke-WebRequest http://127.0.0.1:10100 -UseBasicParsing -TimeoutSec 3).StatusCode -eq 200 } catch { }
@@ -118,22 +140,16 @@ jobs:
           node magnitude_e2e.mjs Paris magnitude-e2e.png
           $rc = $LASTEXITCODE
           Pop-Location
-          Stop-Process -Id $bridge.Id -Force -ErrorAction SilentlyContinue
           wsl.exe -d Ubuntu-24.04 -u root --exec pkill -f bridge.py
-          $req = @(Get-Content bridge-e2e.log -Encoding UTF8 | Select-String 'POST|GET /v1|WARNING|failed|READY' |
-            ForEach-Object { "$_".Replace('%', '%25') }) -join '%0A'
-          Write-Output "::notice title=bridge requests during Magnitude e2e::$req"
-          foreach ($f in 'mag.log', 'mag.err') {
-            if (Test-Path $f) { $t = ((Get-Content $f -Tail 40 -Encoding UTF8) -join '%0A'); Write-Output "::warning title=$f tail::$t" }
-          }
+          Stop-Process -Id $bridge.Id -Force -ErrorAction SilentlyContinue
           exit $rc
-      - name: publish smoke log tail as an annotation
+      - name: publish logs as annotations
         if: always()
         shell: powershell
         run: |
-          foreach ($f in 'smoke1.log', 'smoke2.log') {
+          foreach ($f in 'smoke1.log', 'smoke2.log', 'smoke3.log', 'bridge-ui.log') {
             if (-not (Test-Path $f)) { continue }
-            $t = (Get-Content $f -Tail 120 -Encoding UTF8) -join "`n"
+            $t = (Get-Content $f -Tail 100 -Encoding UTF8) -join "`n"
             $t = $t.Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
             Write-Output "::warning title=$f tail::$t"
           }

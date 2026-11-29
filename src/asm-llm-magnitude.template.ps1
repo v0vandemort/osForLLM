@@ -32,7 +32,8 @@ param(
   [int]$MaxTokens = 512,
   [string]$Distro = '',
   [switch]$Reconfigure,
-  [switch]$NoMagnitude,
+  [switch]$WithMagnitude,      # also install Magnitude and register the model as its custom provider
+  [switch]$NoMagnitude,        # kept for compatibility: Magnitude is off unless -WithMagnitude
   [switch]$SmokeTest,          # self-check: run everything, ask the model once via the API, stop, exit 0/1
   [switch]$Yes                 # accept prompts (WSL memory) without asking
 )
@@ -316,7 +317,7 @@ function Find-Magnitude {
 }
 
 $OpenUrl = "http://127.0.0.1:$Port/"
-if (-not $NoMagnitude) {
+if ($WithMagnitude -and -not $NoMagnitude) {
   $mag = Find-Magnitude
   if (-not $mag) {
     Say 'Magnitude не установлен. Ставлю CLI с magnitude.dev (официальный установщик).'
@@ -332,15 +333,11 @@ if (-not $NoMagnitude) {
   try { Merge-MagnitudeConfig $cfgPath $Port $ModelId $Label $Ctx $MaxTokens }
   catch { Die "не читается $cfgPath (битый JSON?): $($_.Exception.Message). Исправь или удали файл." }
   Say "Magnitude: провайдер 'asmllm' записан в $cfgPath"
-
-  if ($mag) {
-    if (-not (Test-Port 10100)) {
-      Say 'запускаю magnitude serve (свёрнутое окно)'
-      Start-Process -FilePath $mag -ArgumentList 'serve' -WindowStyle Minimized
-    }
-    $OpenUrl = 'http://127.0.0.1:10100'
-  } else {
-    Warn 'Magnitude недоступен, открою встроенный чат моста.'
+  Warn ("Чат Magnitude 0.3.8 показывает только модели своего движка: '$Label - asm OS' там не появится. " +
+        "Провайдер доступен агентам Magnitude; для разговора открывается встроенный чат.")
+  if ($mag -and -not (Test-Port 10100)) {
+    Say 'запускаю magnitude serve (свёрнутое окно)'
+    Start-Process -FilePath $mag -ArgumentList 'serve' -WindowStyle Minimized
   }
 }
 
@@ -352,13 +349,18 @@ if (Test-Port $Port) { Die "порт $Port занят другой програ�
 
 $bridgeArgs = @('python3', '-u', "$Remote/bin/bridge.py", '--model', $Model,
   '--kernel', "$Remote/llm.asm/build/asm-llm-os.elf", '--port', "$Port", '--ctx', "$Ctx",
-  '--max-tokens', "$MaxTokens", '--model-id', $ModelId)
+  '--max-tokens', "$MaxTokens", '--model-id', $ModelId, '--label', $Label)
+
+# Start-Process joins -ArgumentList with plain spaces in PowerShell 5.1: quote what needs it
+function Join-NativeArgs([string[]]$list) {
+  ($list | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } }) -join ' '
+}
 
 if ($SmokeTest) {
   Say 'самопроверка: запускаю ОС, задаю один вопрос через API, останавливаю'
   $log = Join-Path $App 'smoke-bridge.log'
   $bridge = Start-Process -FilePath wsl.exe -PassThru -NoNewWindow -RedirectStandardError $log `
-    -ArgumentList (@('-d', $Distro, '-u', 'root', '--exec') + $bridgeArgs)
+    -ArgumentList (Join-NativeArgs (@('-d', $Distro, '-u', 'root', '--exec') + $bridgeArgs))
   $ok = $false; $h = $null
   $deadline = (Get-Date).AddMinutes(30)
   while ((Get-Date) -lt $deadline -and -not $bridge.HasExited) {
@@ -409,9 +411,8 @@ Start-Job -ArgumentList $Port, $OpenUrl -ScriptBlock {
 Write-Host ''
 Say "Модель:   $Label"
 Say "API:      http://127.0.0.1:$Port/v1   (модель '$ModelId')"
-Say "Чат:      http://127.0.0.1:$Port/     (работает и без Magnitude)"
-if ($OpenUrl -like '*10100*') { Say "Magnitude: $OpenUrl -> в списке моделей выбери '$Label - asm OS'" }
-Say 'Браузер откроется сам, когда ОС загрузится. Остановить: Ctrl+C'
+Say "Чат:      http://127.0.0.1:$Port/"
+Say 'Чат откроется в браузере, когда ОС загрузится. Остановить: Ctrl+C'
 Write-Host ''
 
 W @bridgeArgs

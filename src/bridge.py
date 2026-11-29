@@ -23,6 +23,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -131,6 +132,7 @@ class AsmOS:
         self.error = ""
         self.info = {}
         self.kvm_failed = ""     # set when QEMU+KVM dies before the OS banner: retry with TCG
+        self.think = False        # kernel reasoning mode (/think, /nothink); boots with think=0
 
     # ---- low level
     def _cmd(self):
@@ -231,6 +233,7 @@ class AsmOS:
                 if line.strip():
                     log("os:", line.rstrip())
             self.history = []
+            self.think = False
             self.state = "ready"
             if self.kvm_failed:
                 self.info["warning"] = "KVM failed, running in software emulation: " + self.kvm_failed
@@ -251,30 +254,40 @@ class AsmOS:
         self.history = []
 
     # ---- one chat turn
-    def turn(self, user_text, on_text):
-        """Feed one user line, stream decoded text into on_text. Returns (text, usage, ctx_reset)."""
+    def set_think(self, think):
+        if self.think != think:
+            self._send(b"/think" if think else b"/nothink")
+            self._read_until(PROMPT, 60)
+            self.think = think
+
+    def turn(self, user_text, on_text, cancelled):
+        """Feed one user line, stream decoded text into on_text(kind, piece) with kind "content" or
+        "reasoning". Returns (text, reasoning, usage, ctx_reset). Raises Cancelled if the client left."""
         self._send(encode_line(user_text))
         self._read_until(b"\n", 60)                         # the kernel echoes the line
         timeout = self.args.gen_timeout
         ctx_reset = False
         while True:                                         # status lines before generation
-            self._fill(lambda: len(self.buf) >= len(CHAT_TAG), timeout, "output")
+            self._fill(lambda: len(self.buf) >= len(CHAT_TAG) or cancelled(), timeout, "output")
+            if cancelled():
+                raise Cancelled()
             if not self.buf.startswith(CHAT_TAG):
                 break
             line = self._read_until(b"\n", 60)
             ctx_reset = ctx_reset or line.startswith(CTX_FULL)
             log("os:", line.decode("utf-8", "replace"))
         dec = codecs.getincrementaldecoder("utf-8")("replace")
-        out = []
+        split = ThinkSplitter(on_text)
 
         def emit(raw, final=False):
             piece = dec.decode(raw, final=final)
-            if piece:
-                out.append(piece)
-                on_text(piece)
+            if piece or final:
+                split.feed(piece, final=final)
 
         deadline = time.monotonic() + timeout
         while STATS not in self.buf:
+            if cancelled():
+                raise Cancelled()
             safe = len(self.buf) - len(STATS)               # keep a possible partial marker
             if safe > 0:
                 emit(self.buf[:safe])
@@ -289,9 +302,11 @@ class AsmOS:
         emit(body, final=True)
         stats = "prefill:" + self._read_until(PROMPT, 60).decode("utf-8", "replace")
         log("os:", " | ".join(s.strip() for s in stats.strip().splitlines() if s.strip()))
-        return "".join(out).strip("\n"), parse_usage(stats), ctx_reset
+        return split.content.strip("\n"), split.reasoning.strip(), parse_usage(stats), ctx_reset
 
-    def chat(self, messages, on_text):
+    def chat(self, messages, on_text=None, think=False, cancelled=lambda: False):
+        """Returns {"text", "reasoning", "usage", "context_dropped"}. on_text(kind, piece) streams."""
+        on_text = on_text or (lambda _k, _p: None)
         conv = [(m.get("role"), content_text(m.get("content"))) for m in messages
                 if m.get("role") in ("user", "assistant")]
         if not conv or conv[-1][0] != "user":
@@ -307,14 +322,22 @@ class AsmOS:
                         self.clear()
                     if prev:
                         log(f"{len(prev)} earlier messages are not in the KV-cache; answering the last one")
-                text, usage, ctx_reset = self.turn(conv[-1][1], on_text)
+                self.set_think(think)
+                text, reasoning, usage, ctx_reset = self.turn(conv[-1][1], on_text, cancelled)
                 if ctx_reset:
                     self.history = None   # kernel dropped history itself; resync with /clear next time
                 else:
                     self.history = (prev if continued else []) + \
                         [("user", norm(conv[-1][1])), ("assistant", norm(text))]
-                return text, usage
+                return {"text": text, "reasoning": reasoning, "usage": usage,
+                        "context_dropped": bool(prev) and (not continued or ctx_reset)}
             except ValueError:
+                raise
+            except Cancelled:
+                # the kernel cannot abort a generation: restart the OS (KVM boot is well under a second)
+                log("client cancelled -> stopping the OS, it restarts on the next request")
+                self.kill()
+                self.state = "stopped"
                 raise
             except Exception:
                 log("turn failed; the OS will be restarted on the next request")
@@ -322,6 +345,64 @@ class AsmOS:
                 if self.state != "error":
                     self.state = "stopped"
                 raise
+
+
+class Cancelled(Exception):
+    pass
+
+
+class ThinkSplitter:
+    """Routes Qwen3 output: text inside a leading <think>...</think> is reasoning, the rest is content."""
+    OPEN, CLOSE = "<think>", "</think>"
+
+    def __init__(self, sink):
+        self.sink = sink
+        self.state = "start"          # start -> reasoning -> content
+        self.pending = ""
+        self.content = ""
+        self.reasoning = ""
+
+    def _out(self, kind, text):
+        if not text:
+            return
+        if kind == "content":
+            if not self.content:
+                text = text.lstrip("\n")
+                if not text:
+                    return
+            self.content += text
+        else:
+            self.reasoning += text
+        self.sink(kind, text)
+
+    def feed(self, piece, final=False):
+        self.pending += piece
+        while True:
+            if self.state == "start":
+                head = self.pending.lstrip()
+                if head.startswith(self.OPEN):
+                    self.pending = head[len(self.OPEN):]
+                    self.state = "reasoning"
+                    continue
+                if not final and len(head) < len(self.OPEN) and self.OPEN.startswith(head):
+                    return                                # might still become <think>
+                self.state = "content"
+                continue
+            if self.state == "reasoning":
+                i = self.pending.find(self.CLOSE)
+                if i >= 0:
+                    self._out("reasoning", self.pending[:i])
+                    self.pending = self.pending[i + len(self.CLOSE):]
+                    self.state = "content"
+                    continue
+                keep = 0 if final else len(self.CLOSE) - 1
+                cut = max(0, len(self.pending) - keep)
+                self._out("reasoning", self.pending[:cut])
+                self.pending = self.pending[cut:]
+                return
+            self._out("content", self.pending)
+            self.pending = ""
+            return
 
 
 def norm(t):
@@ -355,53 +436,31 @@ def parse_usage(stats):
     u = {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}
     if d:
         u["decode_tok_s"] = float(d.group(2))
+    c = re.search(r"ctx=(\d+)/(\d+)", stats)
+    if c:
+        u["ctx_used"], u["ctx_max"] = int(c.group(1)), int(c.group(2))
     return u
 
 
 # --------------------------------------------------------------------------- HTTP
-CHAT_PAGE = r"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>asm-llm</title>
-<style>
-:root{color-scheme:light dark;--b:#8884}body{font:15px/1.5 system-ui,sans-serif;max-width:760px;margin:0 auto;padding:16px}
-#log{display:flex;flex-direction:column;gap:10px;margin:12px 0 90px}.m{padding:8px 12px;border-radius:10px;white-space:pre-wrap;border:1px solid var(--b)}
-.u{align-self:flex-end;background:#3b82f622}.a{align-self:flex-start}.s{font-size:12px;opacity:.65}
-form{position:fixed;bottom:0;left:0;right:0;padding:12px;background:Canvas;border-top:1px solid var(--b)}
-form div{max-width:760px;margin:0 auto;display:flex;gap:8px}input{flex:1;padding:10px;font:inherit}button{padding:10px 16px;font:inherit}
-</style></head><body><h3>asm-llm · bare-metal Qwen3</h3><div class="s" id="st">…</div><div id="log"></div>
-<form id="f"><div><input id="q" autocomplete="off" placeholder="Сообщение (до ~1000 байт)"><button>→</button>
-<button type="button" id="n">Новый чат</button></div></form>
-<script>
-const log=document.getElementById('log'),q=document.getElementById('q'),st=document.getElementById('st');let msgs=[];
-const health=()=>fetch('/health').then(r=>r.json()).then(h=>{st.textContent=h.state+(h.error?' — '+h.error:'')+
- (h.accel?' · '+h.accel:'')+(h.ctx?' · ctx '+h.ctx:'')+(h.smp?' · '+h.smp+' vCPU':'');if(h.state==='booting')setTimeout(health,2000)});health();
-function add(c,t){const d=document.createElement('div');d.className='m '+c;d.textContent=t;log.append(d);d.scrollIntoView();return d}
-document.getElementById('n').onclick=()=>{msgs=[];log.innerHTML=''};
-document.getElementById('f').onsubmit=async e=>{e.preventDefault();const t=q.value.trim();if(!t)return;q.value='';
- add('u',t);msgs.push({role:'user',content:t});const d=add('a','…');let acc='';
- const r=await fetch('/v1/chat/completions',{method:'POST',headers:{'content-type':'application/json'},
-  body:JSON.stringify({model:'asm',stream:true,stream_options:{include_usage:true},messages:msgs})});
- if(!r.ok){d.textContent='Ошибка: '+await r.text();msgs.pop();return}
- const rd=r.body.getReader(),dc=new TextDecoder();let b='';
- for(;;){const{value,done}=await rd.read();if(done)break;b+=dc.decode(value,{stream:true});let i;
-  while((i=b.indexOf('\n\n'))>=0){const ev=b.slice(0,i);b=b.slice(i+2);if(!ev.startsWith('data: ')||ev==='data: [DONE]')continue;
-   const j=JSON.parse(ev.slice(6));if(j.error){d.textContent='Ошибка: '+j.error.message;continue}
-   const c=j.choices&&j.choices[0];if(c&&c.delta&&c.delta.content){acc+=c.delta.content;d.textContent=acc}
-   if(j.usage&&j.usage.decode_tok_s)add('s',j.usage.completion_tokens+' tok · '+j.usage.decode_tok_s+' tok/s')}}
- msgs.push({role:'assistant',content:acc});health()};
-</script></body></html>"""
+FALLBACK_PAGE = """<!doctype html><meta charset="utf-8"><title>asm-llm</title>
+<p>chat.html not found next to bridge.py. The API works: POST /v1/chat/completions</p>"""
 
 
-def make_handler(osm, model_id):
+def make_handler(osm, model_id, page_path, label):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt, *a):
             log(self.address_string(), fmt % a)
 
-        def _body(self, code, ctype, body):
+        def _body(self, code, ctype, body, extra=None):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
@@ -412,15 +471,32 @@ def make_handler(osm, model_id):
             kind = "invalid_request_error" if code < 500 else "server_error"
             self._json(code, {"error": {"message": msg, "type": kind}})
 
+        def client_gone(self, alive):
+            """True once the client closed the connection (works during a silent prefill too)."""
+            if not alive[0]:
+                return True
+            try:
+                r, _, _ = select.select([self.connection], [], [], 0)
+                if r and self.connection.recv(1, socket.MSG_PEEK) == b"":
+                    alive[0] = False
+            except OSError:
+                alive[0] = False
+            return not alive[0]
+
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path in ("/v1/models", "/models"):
                 self._json(200, {"object": "list", "data": [
                     {"id": model_id, "object": "model", "created": 0, "owned_by": "llm.asm"}]})
             elif path == "/health":
-                self._json(200, {"state": osm.state, "error": osm.error, **osm.info})
-            elif path == "":
-                self._body(200, "text/html; charset=utf-8", CHAT_PAGE.encode())
+                self._json(200, {"state": osm.state, "error": osm.error, "label": label,
+                                 "model_id": model_id, "think": osm.think, **osm.info})
+            elif path in ("", "/index.html"):
+                try:
+                    body = open(page_path, "rb").read()
+                except OSError:
+                    body = FALLBACK_PAGE.encode()
+                self._body(200, "text/html; charset=utf-8", body)
             else:
                 self._err(404, "not found")
 
@@ -439,19 +515,22 @@ def make_handler(osm, model_id):
             cid = "chatcmpl-" + uuid.uuid4().hex[:24]
             created = int(time.time())
             model = req.get("model") or model_id
+            think = bool(req.get("think")) or str(req.get("reasoning_effort") or "none").lower() not in ("none", "")
 
             if not req.get("stream"):
                 try:
-                    text, usage = osm.chat(messages, lambda _p: None)
+                    r = osm.chat(messages, think=think)
                 except ValueError as e:
                     return self._err(400, str(e))
                 except Exception as e:
                     return self._err(503, str(e))
+                msg = {"role": "assistant", "content": r["text"]}
+                if r["reasoning"]:
+                    msg["reasoning_content"] = r["reasoning"]
                 return self._json(200, {
                     "id": cid, "object": "chat.completion", "created": created, "model": model,
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
-                                 "finish_reason": "stop"}],
-                    "usage": usage})
+                    "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+                    "usage": r["usage"], "x_context_dropped": r["context_dropped"]})
 
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -468,7 +547,7 @@ def make_handler(osm, model_id):
                     self.wfile.write(raw)
                     self.wfile.flush()
                 except OSError:
-                    alive[0] = False   # client left: keep draining the OS output, stop sending
+                    alive[0] = False
 
             def emit(obj):
                 send(b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
@@ -477,17 +556,24 @@ def make_handler(osm, model_id):
                 return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
                         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
+            def on_text(kind, piece):
+                emit(chunk({"reasoning_content": piece} if kind == "reasoning" else {"content": piece}))
+
             emit(chunk({"role": "assistant", "content": ""}))
             try:
-                _text, usage = osm.chat(messages, lambda p: emit(chunk({"content": p})))
+                r = osm.chat(messages, on_text, think=think, cancelled=lambda: self.client_gone(alive))
+            except Cancelled:
+                return
             except Exception as e:
                 emit({"error": {"message": str(e), "type": "server_error"}})
                 send(b"data: [DONE]\n\n")
                 return
-            emit(chunk({}, "stop"))
+            final = chunk({}, "stop")
+            final["x_context_dropped"] = r["context_dropped"]
+            emit(final)
             if (req.get("stream_options") or {}).get("include_usage"):
                 emit({"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
-                      "choices": [], "usage": usage})
+                      "choices": [], "usage": r["usage"]})
             send(b"data: [DONE]\n\n")
     return H
 
@@ -501,6 +587,8 @@ def main():
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=8099)
     ap.add_argument("--model-id", default="qwen3-asm")
+    ap.add_argument("--label", default="", help="model name shown in the chat")
+    ap.add_argument("--page", default=os.path.join(here, "chat.html"), help="chat UI file")
     ap.add_argument("--ctx", type=int, default=2048)
     ap.add_argument("--ram", type=int, default=0, help="guest RAM in MiB (0 = auto)")
     ap.add_argument("--smp", type=int, default=0, help="vCPUs (0 = all, at most 64)")
@@ -519,7 +607,7 @@ def main():
                 ap.error(f"not found: {p}")
 
     osm = AsmOS(a)
-    srv = ThreadingHTTPServer((a.host, a.port), make_handler(osm, a.model_id))
+    srv = ThreadingHTTPServer((a.host, a.port), make_handler(osm, a.model_id, a.page, a.label or os.path.basename(a.model or a.model_id)))
     srv.daemon_threads = True
 
     def boot_now():

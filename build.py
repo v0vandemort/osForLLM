@@ -6,7 +6,7 @@ import os
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC, DIST = os.path.join(HERE, "src"), os.path.join(HERE, "dist")
 EMBED = {"setup.sh": "src/setup.sh", "bridge.py": "src/bridge.py", "prepare_model.py": "src/prepare_model.py",
-         "llm-asm-bigmem.patch": "patches/llm-asm-bigmem.patch"}
+         "chat.html": "src/chat.html", "llm-asm-bigmem.patch": "patches/llm-asm-bigmem.patch"}
 
 
 def main():

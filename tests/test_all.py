@@ -55,7 +55,8 @@ def test_bridge():
     port = free_port()
     env = dict(os.environ, FAKE_CTX="60")
     p = subprocess.Popen([sys.executable, os.path.join(SRC, "bridge.py"), "--fake", os.path.join(HERE, "fake_os.py"),
-                          "--host", "127.0.0.1", "--port", str(port)], stderr=subprocess.PIPE, env=env, text=True)
+                          "--host", "127.0.0.1", "--port", str(port), "--label", "Qwen/Qwen3-0.6B test"],
+                         stderr=subprocess.PIPE, env=env, text=True)
     try:
         for _ in range(100):
             try:
@@ -70,7 +71,8 @@ def test_bridge():
         m = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models"))
         check("/v1/models", m["data"][0]["id"] == "qwen3-asm", m)
         page = urllib.request.urlopen(f"http://127.0.0.1:{port}/").read().decode()
-        check("chat page", "<title>asm-llm</title>" in page)
+        check("chat page served from chat.html", "asm-llm" in page and 'aria-label="Сообщение"' in page, page[:200])
+        check("/health has label", h.get("label") == "Qwen/Qwen3-0.6B test", h)
 
         code, r = post(port, {"model": "qwen3-asm", "messages": [
             {"role": "system", "content": "be brief"}, {"role": "user", "content": "привет мир"}]})
@@ -123,6 +125,53 @@ def test_bridge():
         # content as list of parts (OpenAI multi-part)
         _, r = post(port, {"messages": [{"role": "user", "content": [{"type": "text", "text": "части"}]}]})
         check("multi-part content", "«части»" in r["choices"][0]["message"]["content"], r)
+
+        # usage carries context fill; context_dropped only when earlier messages are not in the KV cache
+        _, r = post(port, {"messages": [{"role": "user", "content": "раз"}]})
+        check("usage has ctx_used/ctx_max", r["usage"].get("ctx_used") == 11 and r["usage"].get("ctx_max") == 2048, r["usage"])
+        check("fresh chat: context not dropped", r["x_context_dropped"] is False, r)
+        hist = [{"role": "user", "content": "раз"}, {"role": "assistant", "content": r["choices"][0]["message"]["content"]},
+                {"role": "user", "content": "два"}]
+        _, r = post(port, {"messages": hist})
+        check("continued chat: context kept", r["x_context_dropped"] is False, r)
+        _, r = post(port, {"messages": [{"role": "user", "content": "старое"}, {"role": "assistant", "content": "x"},
+                                        {"role": "user", "content": "новое"}]})
+        check("foreign history: context_dropped flagged", r["x_context_dropped"] is True, r)
+
+        # thinking: separate reasoning stream, no tags in content
+        _, r = post(port, {"think": True, "messages": [{"role": "user", "content": "подумай"}]})
+        m = r["choices"][0]["message"]
+        check("think (non-stream): reasoning_content separate",
+              m.get("reasoning_content") == "Думаю о «подумай»." and m["content"].startswith("Ответ на «подумай»")
+              and "<think>" not in m["content"], m)
+        code, (ev, done) = post(port, {"stream": True, "reasoning_effort": "high",
+                                       "messages": [{"role": "user", "content": "ещё"}]}, stream=True)
+        reasoning = "".join(c["choices"][0]["delta"].get("reasoning_content", "") for c in ev if c.get("choices"))
+        content = stream_text(ev)
+        check("think (stream): reasoning deltas + clean content",
+              reasoning.strip() == "Думаю о «ещё»." and content.startswith("Ответ на «ещё»") and "think>" not in content,
+              (reasoning, content))
+        _, r = post(port, {"messages": [{"role": "user", "content": "без раздумий"}]})
+        check("think off again: no reasoning", "reasoning_content" not in r["choices"][0]["message"], r)
+
+        # cancel: client drops the connection mid-generation -> OS stopped, next request works
+        sk = socket.create_connection(("127.0.0.1", port))
+        body = json.dumps({"stream": True, "messages": [{"role": "user", "content": "долго"}]}).encode()
+        sk.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                   b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        sk.recv(4096)
+        time.sleep(0.6)
+        sk.close()
+        t0 = time.time()
+        while time.time() - t0 < 10:
+            h = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=5))
+            if h["state"] == "stopped":
+                break
+            time.sleep(0.2)
+        check("cancel: OS stopped after client left", h["state"] == "stopped", h)
+        _, r = post(port, {"messages": [{"role": "user", "content": "после отмены"}]})
+        check("cancel: next request boots the OS again and answers",
+              r["choices"][0]["message"]["content"].startswith("Ответ на «после отмены»"), r)
     finally:
         p.terminate()
         try:
