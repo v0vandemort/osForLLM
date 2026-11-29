@@ -97,12 +97,22 @@ if (-not $Distro) {
   }
   $Distro = 'Ubuntu-24.04'
 }
-Say "WSL: $Distro"
+Say "WSL: $Distro - запускаю (первый запуск дистрибутива может занять 1-2 минуты)"
 
-W true | Out-Null
-if ($LASTEXITCODE -ne 0) {
-  Die "дистрибутив $Distro не запускается. Открой его один раз из меню Пуск (создай пользователя), закрой и повтори."
+# First contact in the same console, output visible: a never-opened distro finishes installing here and may
+# ask for a UNIX user name. Bounded wait, so a stuck WSL ends with instructions instead of a silent hang.
+$probe = Start-Process -FilePath wsl.exe -ArgumentList @('-d', $Distro, '-u', 'root', '--exec', 'true') -NoNewWindow -PassThru
+$null = $probe.Handle   # keeps ExitCode readable after exit
+if (-not $probe.WaitForExit(180000)) {
+  try { $probe.Kill() } catch { }
+  Die ("WSL не ответил за 3 минуты. Открой '$Distro' из меню Пуск и дождись приглашения командной строки " +
+       "(если спросит имя пользователя и пароль, задай их), закрой окно и запусти снова. " +
+       "Если и там висит: выполни 'wsl --shutdown' в PowerShell и повтори.")
 }
+if ($probe.ExitCode -ne 0) {
+  Die "дистрибутив $Distro не запускается (код $($probe.ExitCode)). Открой его один раз из меню Пуск (создай пользователя), закрой и повтори."
+}
+Say 'WSL отвечает'
 $kernel = (W uname -r | Select-Object -First 1)
 if ($kernel -notmatch 'WSL2|microsoft-standard') {
   Say "$Distro работает в WSL1, перевожу в WSL2 (несколько минут)"
