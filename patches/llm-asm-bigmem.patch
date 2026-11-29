@@ -1,0 +1,559 @@
+diff --git a/02-baremetal-os/boot.asm b/02-baremetal-os/boot.asm
+index 9034434..6285218 100644
+--- a/02-baremetal-os/boot.asm
++++ b/02-baremetal-os/boot.asm
+@@ -4,7 +4,7 @@
+ ; Boot sequence:
+ ;   1. Multiboot 1 header (0x1BADB002) within first 8 KiB of ELF.
+ ;   2. 32-bit _start saves Multiboot magic/info, constructs 4-level page tables
+-;      identity-mapping 0..4 GiB with 2 MiB huge pages (UC on 0xFE000000..4GiB
++;      identity-mapping 0..MAP_GIB GiB with 2 MiB huge pages (UC on 0xFE000000..4GiB
+ ;      for Local APIC MMIO), enables PAE + EFER.LME + CR0.PG, loads 64-bit GDT,
+ ;      and far-jumps to 64-bit Long Mode.
+ ;   3. 64-bit long_mode_start records initial RDTSC, installs minimal exception
+@@ -75,10 +75,10 @@ _start:
+     mov     [g_boot_tsc], eax
+     mov     [g_boot_tsc + 4], edx
+ 
+-    ; Zero page tables (6 pages = 24 KiB = 6144 dwords)
++    ; Zero page tables: PML4 + PDPT + MAP_GIB page directories (contiguous in .bss)
+     mov     edi, pml4_table
+     xor     eax, eax
+-    mov     ecx, (6 * 4096) / 4
++    mov     ecx, ((2 + MAP_GIB) * 4096) / 4
+     rep     stosd
+ 
+     ; PML4[0] -> pdpt_table | Present | Writable (0x03)
+@@ -86,39 +86,46 @@ _start:
+     or      eax, 0x03
+     mov     [pml4_table], eax
+ 
+-    ; PDPT[0..3] -> pd_tables[0..3] | Present | Writable (0x03)
++    ; PDPT[0..MAP_GIB-1] -> pd_tables[i] | Present | Writable (0x03)
++    mov     edi, pdpt_table
+     mov     eax, pd_tables
+     or      eax, 0x03
+-    mov     [pdpt_table + 0], eax
+-    add     eax, 4096
+-    mov     [pdpt_table + 8], eax
+-    add     eax, 4096
+-    mov     [pdpt_table + 16], eax
++    mov     ecx, MAP_GIB
++.fill_pdpt:
++    mov     [edi], eax
++    mov     dword [edi + 4], 0
++    add     edi, 8
+     add     eax, 4096
+-    mov     [pdpt_table + 24], eax
++    dec     ecx
++    jnz     .fill_pdpt
+ 
+-    ; Fill all 4 * 512 = 2048 PD entries with 2 MiB huge pages (0..4 GiB)
+-    ; Entries 0..2031 (0x00000000..0xFDFFFFFF): flags 0x83 (P | RW | PS)
++    ; Fill MAP_GIB * 512 PD entries with 2 MiB huge pages (0..MAP_GIB GiB identity map)
+     ; Entries 2032..2047 (0xFE000000..0xFFFFFFFF): flags 0x9B (P | RW | PWT | PCD | PS)
+     ;   -> Strong Uncacheable (UC) for Local APIC (0xFEE00000) & IOAPIC MMIO!
++    ; All other entries, including RAM / model memory above 4 GiB: flags 0x83 (P | RW | PS)
++    ; Physical address is tracked as edx:ebx (we are still in 32-bit protected mode).
+     mov     edi, pd_tables
+-    xor     ebx, ebx                    ; physical address = 0
+-    xor     ecx, ecx                    ; entry index = 0..2047
++    xor     ebx, ebx                    ; physical address low  = 0
++    xor     edx, edx                    ; physical address high = 0
++    xor     ecx, ecx                    ; entry index
+ .fill_pd:
+     mov     eax, ebx
+     cmp     ecx, 2032
+-    jae     .mmio_flags
+-    or      eax, 0x83
+-    jmp     .store_pde
+-.mmio_flags:
++    jb      .wb_flags
++    cmp     ecx, 2048
++    jae     .wb_flags
+     or      eax, 0x9B
++    jmp     .store_pde
++.wb_flags:
++    or      eax, 0x83
+ .store_pde:
+     mov     [edi], eax
+-    mov     dword [edi + 4], 0          ; upper 32 bits = 0 (all < 4 GiB)
++    mov     [edi + 4], edx              ; upper 32 bits of the physical address
+     add     edi, 8
+     add     ebx, 0x00200000             ; +2 MiB
++    adc     edx, 0
+     inc     ecx
+-    cmp     ecx, 2048
++    cmp     ecx, MAP_GIB * 512
+     jb      .fill_pd
+ 
+     ; Load CR3 with PML4 physical address
+@@ -396,7 +403,7 @@ section .bss
+ alignb 4096
+ pml4_table:     resb 4096
+ pdpt_table:     resb 4096
+-pd_tables:      resb 4 * 4096           ; 4 x 512 x 2 MiB = 4 GiB identity map
++pd_tables:      resb MAP_GIB * 4096     ; MAP_GIB x 512 x 2 MiB = MAP_GIB GiB identity map
+ 
+ alignb 16
+ idt64:          resb 32 * 16
+diff --git a/02-baremetal-os/kernel.asm b/02-baremetal-os/kernel.asm
+index f64052b..b4be085 100644
+--- a/02-baremetal-os/kernel.asm
++++ b/02-baremetal-os/kernel.asm
+@@ -96,6 +96,7 @@ kernel_main:
+     mov     dword [rel opt_has_prompt], 0
+     mov     qword [rel opt_max_tok], 128
+     mov     qword [rel opt_ctx_len], 2048
++    mov     qword [rel opt_model_addr], 0
+     mov     qword [rel opt_req_threads], 0 ; 0 = all online SMP cores
+     mov     dword [rel opt_think], 0
+     mov     dword [rel opt_raw], 0
+@@ -131,19 +132,56 @@ kernel_main:
+     call    parse_cmdline
+ .no_cmdline:
+ 
+-    ; Locate .asmbin Multiboot module (flags bit 3 = 0x08, mods_count >= 1)
++    ; Locate the .asmbin, in order:
++    ;   1. model_addr=0x... on the cmdline (64-bit physical address)
++    ;   2. Multiboot module (flags bit 3 = 0x08, mods_count >= 1; must sit below 4 GiB)
++    ;   3. scan 1 GiB-aligned addresses in [4 GiB, MAP_LIMIT) for the ASML magic:
++    ;      QEMU maps the file there zero-copy with memory-backend-file + pc-dimm
++    mov     r13, [rel opt_model_addr]
++    test    r13, r13
++    jnz     .model_by_addr
+     mov     eax, [r12 + MBI_FLAGS]
+     test    eax, 0x08
+-    jz      .err_no_module
++    jz      .scan_model
+     mov     eax, [r12 + MBI_MODS_COUNT]
+     test    eax, eax
+-    jz      .err_no_module
++    jz      .scan_model
+ 
+     mov     eax, [r12 + MBI_MODS_ADDR]  ; ptr to first mb_module_t
+     mov     r13d, [rax + MB_MOD_START]  ; r13 = mod_start
+     mov     r14d, [rax + MB_MOD_END]    ; r14 = mod_end
+     cmp     r14, r13
+     jbe     .err_no_module
++    jmp     .model_found
++
++.scan_model:
++    mov     r13, 0x100000000
++.scan_lp:
++    cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
++    je      .model_by_addr
++    add     r13, 0x40000000
++    mov     rax, MAP_LIMIT
++    cmp     r13, rax
++    jb      .scan_lp
++    jmp     .err_no_module
++
++.model_by_addr:
++    test    r13, 63                     ; weights need 64-byte alignment
++    jnz     .err_bad_magic
++    mov     rax, MAP_LIMIT - 128
++    cmp     r13, rax
++    jae     .err_bad_magic
++    cmp     dword [r13 + HDR_MAGIC], ASMBIN_MAGIC
++    jne     .err_bad_magic
++    mov     r14, [r13 + HDR_FILE_SIZE]  ; size comes from the .asmbin header
++    test    r14, r14
++    jz      .err_bad_magic
++    add     r14, r13                    ; r14 = model end
++    mov     rax, MAP_LIMIT
++    cmp     r14, rax
++    ja      .err_bad_magic              ; must fit in the identity map
++
++.model_found:
+     mov     [rel g_mod_start], r13
+     mov     [rel g_mod_end], r14
+     mov     r15, r14
+@@ -1274,12 +1312,47 @@ parse_cmdline:
+     lea     rsi, [rel key_max_tokens]
+     call    str_eq
+     test    eax, eax
+-    jz      .chk_ctx
++    jz      .chk_model_addr
+     lea     rdi, [rel cmd_val_buf]
+     call    parse_u64
+     mov     [rel opt_max_tok], rax
+     jmp     .tok_lp
+ 
++.chk_model_addr:
++    lea     rdi, [rel cmd_key_buf]
++    lea     rsi, [rel key_model_addr]
++    call    str_eq
++    test    eax, eax
++    jz      .chk_ctx
++    lea     rsi, [rel cmd_val_buf]      ; hex with optional 0x prefix
++    cmp     byte [rsi], '0'
++    jne     .hex_go
++    mov     al, [rsi + 1]
++    or      al, 0x20
++    cmp     al, 'x'
++    jne     .hex_go
++    add     rsi, 2
++.hex_go:
++    xor     eax, eax
++.hex_lp:
++    movzx   ecx, byte [rsi]
++    lea     edx, [rcx - '0']
++    cmp     edx, 9
++    jbe     .hex_dig
++    or      ecx, 0x20
++    lea     edx, [rcx - 'a']
++    cmp     edx, 5
++    ja      .hex_done
++    add     edx, 10
++.hex_dig:
++    shl     rax, 4
++    or      rax, rdx
++    inc     rsi
++    jmp     .hex_lp
++.hex_done:
++    mov     [rel opt_model_addr], rax
++    jmp     .tok_lp
++
+ .chk_ctx:
+     lea     rdi, [rel cmd_key_buf]
+     lea     rsi, [rel key_ctx]
+@@ -1472,6 +1545,7 @@ cmd_help:       db "/help", 0
+ key_prompt:       db "prompt", 0
+ key_max_tokens:   db "max_tokens", 0
+ key_ctx:          db "ctx", 0
++key_model_addr:   db "model_addr", 0
+ key_threads:      db "threads", 0
+ key_think:        db "think", 0
+ key_raw:          db "raw", 0
+@@ -1484,7 +1558,7 @@ key_single_turn:  db "single_turn", 0
+ 
+ msg_err_avx2:   db "[FATAL] CPU lacks AVX2+FMA+XSAVE (use QEMU -cpu host)", 10, 0
+ msg_err_mb:     db "[FATAL] Invalid Multiboot 1 magic", 10, 0
+-msg_err_mod:    db "[FATAL] Missing .asmbin Multiboot module (pass -initrd model.asmbin)", 10, 0
++msg_err_mod:    db "[FATAL] No .asmbin model: pass -initrd model.asmbin, map it as a pc-dimm above 4 GiB, or model_addr=0x...", 10, 0
+ msg_err_magic:  db "[FATAL] Invalid .asmbin magic (expected ASML)", 10, 0
+ msg_err_oom:    db "[FATAL] Not enough free physical RAM (use -m 2G)", 10, 0
+ msg_err_model:  db "[FATAL] model_init failed (arena OOM or bad header)", 10, 0
+@@ -1502,6 +1576,7 @@ g_chat_pos:       resq 1
+ 
+ opt_max_tok:      resq 1
+ opt_ctx_len:      resq 1
++opt_model_addr:   resq 1
+ opt_req_threads:  resq 1
+ opt_rng:          resq 1
+ opt_temp:         resd 1
+diff --git a/02-baremetal-os/os_constants.inc b/02-baremetal-os/os_constants.inc
+index 95d1fc1..a1499c5 100644
+--- a/02-baremetal-os/os_constants.inc
++++ b/02-baremetal-os/os_constants.inc
+@@ -83,5 +83,10 @@
+ %define OS_MAX_CPUS         64
+ %define BSP_STACK_SIZE      65536
+ %define AP_STACK_SIZE       32768           ; 32 KiB per AP core (64 * 32K = 2 MiB in .bss)
++; Identity map size: 0..MAP_GIB GiB with 2 MiB pages (MAP_GIB page directories in .bss).
++; 128 GiB covers guest RAM + a model of up to ~64 GiB mapped as a QEMU pc-dimm above RAM.
++%define MAP_GIB             128
++%define MAP_LIMIT           (MAP_GIB * 0x40000000)
++%define LOW_RAM_LIMIT       0xF0000000      ; below Local APIC / IOAPIC MMIO
+ %define CMDLINE_BUF_SIZE    1024
+ %define LINE_BUF_SIZE       1024
+diff --git a/02-baremetal-os/runtime.asm b/02-baremetal-os/runtime.asm
+index 91213ee..d8f63aa 100644
+--- a/02-baremetal-os/runtime.asm
++++ b/02-baremetal-os/runtime.asm
+@@ -42,8 +42,8 @@ global g_arena_used_mb
+ 
+ ; ----------------------------------------------------------------------------
+ ; int64 mem_init(const void *mbi in rdi, uint64 mod_start in rsi, uint64 mod_end in rdx)
+-; Finds the largest usable RAM region below 0xF0000000 (3.75 GiB, strictly
+-; inside our 4 GiB identity map and below Local APIC MMIO) that does NOT
++; Finds the largest usable RAM region (below 0xF0000000 under 4 GiB, or above
++; 4 GiB up to MAP_LIMIT, i.e. inside the identity map and off the MMIO hole) that does NOT
+ ; overlap [0, kernel_end) or [mod_start, mod_end).
+ ; Returns 0 on success, -1 if no usable heap found.
+ ; ----------------------------------------------------------------------------
+@@ -105,12 +105,18 @@ mem_init:
+     add     [rel total_ram_bytes], r9
+     lea     r9,  [r8 + r9]              ; region end = start + length
+ 
+-    ; Clamp to [min_floor, 0xF0000000)
++    ; Clamp to [min_floor, limit): regions starting below 4 GiB end at LOW_RAM_LIMIT
++    ; (Local APIC / IOAPIC MMIO), regions above 4 GiB end at MAP_LIMIT (identity map size)
+     cmp     r8, r14
+     jae     .s_ok
+     mov     r8, r14
+ .s_ok:
+-    mov     rax, 0xF0000000
++    mov     rax, LOW_RAM_LIMIT
++    mov     rcx, 0x100000000
++    cmp     r8, rcx
++    jb      .clamp_end
++    mov     rax, MAP_LIMIT
++.clamp_end:
+     cmp     r9, rax
+     jbe     .e_ok
+     mov     r9, rax
+diff --git a/scripts/export_weights.py b/scripts/export_weights.py
+index 33e8681..9b779c5 100644
+--- a/scripts/export_weights.py
++++ b/scripts/export_weights.py
+@@ -88,6 +88,45 @@ def read_tensor_f32(f, hdr, data_offset: int, name: str) -> np.ndarray:
+         raise ValueError(f"Unsupported dtype {dtype} for tensor {name}")
+ 
+ 
++class SafeTensorShards:
++    """All *.safetensors of a model folder (single file or HF shards), looked up by tensor name."""
++
++    def __init__(self, model_dir: str):
++        idx = os.path.join(model_dir, "model.safetensors.index.json")
++        if os.path.isfile(os.path.join(model_dir, "model.safetensors")):
++            files = ["model.safetensors"]
++        elif os.path.isfile(idx):
++            with open(idx, "r") as f:
++                files = sorted(set(json.load(f)["weight_map"].values()))
++        else:
++            files = sorted(n for n in os.listdir(model_dir) if n.endswith(".safetensors"))
++        if not files:
++            raise FileNotFoundError(f"no .safetensors in {model_dir}")
++        self.where = {}
++        self.handles = []
++        for name in files:
++            path = os.path.join(model_dir, name)
++            hdr, data_offset = load_safetensors_header(path)
++            fh = open(path, "rb")
++            self.handles.append(fh)
++            for tensor in hdr:
++                if tensor != "__metadata__":
++                    self.where[tensor] = (fh, hdr, data_offset)
++
++    def __contains__(self, name):
++        return name in self.where
++
++    def get(self, name: str) -> np.ndarray:
++        if name not in self.where:
++            raise KeyError(f"tensor {name} not found in safetensors")
++        fh, hdr, data_offset = self.where[name]
++        return read_tensor_f32(fh, hdr, data_offset, name)
++
++    def close(self):
++        for fh in self.handles:
++            fh.close()
++
++
+ def quantize_matrix_q8_0_row_split(w: np.ndarray, scale_dtype: str = "fp16") -> bytes:
+     """Quantize [M, K] float32 matrix into per-row split Q8_0 bytes."""
+     assert w.ndim == 2
+@@ -238,14 +277,13 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
+     rope_theta = float(cfg["rope_theta"])
+     tie_emb = bool(cfg.get("tie_word_embeddings", True))
+ 
+-    st_path = os.path.join(model_dir, "model.safetensors")
+     tok_path = os.path.join(model_dir, "tokenizer.json")
+-    hdr, data_offset = load_safetensors_header(st_path)
++    st = SafeTensorShards(model_dir)
+ 
+     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+     tok_blob = build_tokenizer_blob(tok_path, vocab_size)
+ 
+-    with open(st_path, "rb") as sf, open(out_path, "wb") as out:
++    with open(out_path, "wb") as out:
+         # Reserve header
+         out.write(b"\x00" * HEADER_SIZE)
+ 
+@@ -253,12 +291,12 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
+         off_tokenizer = pad64(out)
+         out.write(tok_blob)
+ 
+-        # 2. Embeddings (tied with lm_head)
++        # 2. Embeddings (tied with lm_head, or a separate lm_head section after the final norm)
+         off_embed = pad64(out)
+-        emb = read_tensor_f32(sf, hdr, data_offset, "model.embed_tokens.weight")
++        emb = st.get("model.embed_tokens.weight")
+         assert emb.shape == (vocab_size, dim), f"Unexpected embed shape {emb.shape}"
+-        if "lm_head.weight" in hdr and tie_emb:
+-            lmh = read_tensor_f32(sf, hdr, data_offset, "lm_head.weight")
++        if "lm_head.weight" in st and tie_emb:
++            lmh = st.get("lm_head.weight")
+             max_diff = float(np.max(np.abs(emb - lmh)))
+             assert max_diff == 0.0, f"tie_word_embeddings=True but diff={max_diff}"
+             print("Verified embed_tokens == lm_head exact (max_diff=0.0)")
+@@ -275,10 +313,10 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
+             prefix = f"model.layers.{l}"
+ 
+             # 4 FP32 norm vectors
+-            in_norm = read_tensor_f32(sf, hdr, data_offset, f"{prefix}.input_layernorm.weight")
+-            q_norm = read_tensor_f32(sf, hdr, data_offset, f"{prefix}.self_attn.q_norm.weight")
+-            k_norm = read_tensor_f32(sf, hdr, data_offset, f"{prefix}.self_attn.k_norm.weight")
+-            post_norm = read_tensor_f32(sf, hdr, data_offset, f"{prefix}.post_attention_layernorm.weight")
++            in_norm = st.get(f"{prefix}.input_layernorm.weight")
++            q_norm = st.get(f"{prefix}.self_attn.q_norm.weight")
++            k_norm = st.get(f"{prefix}.self_attn.k_norm.weight")
++            post_norm = st.get(f"{prefix}.post_attention_layernorm.weight")
+ 
+             assert in_norm.shape == (dim,)
+             assert q_norm.shape == (head_dim,)
+@@ -302,7 +340,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
+             ]
+             for name, expected_shape in proj_specs:
+                 pad64(out)
+-                mat = read_tensor_f32(sf, hdr, data_offset, name)
++                mat = st.get(name)
+                 assert mat.shape == expected_shape, f"{name}: got {mat.shape}, expected {expected_shape}"
+                 out.write(quantize_matrix_q8_0_row_split(mat, scale_dtype=scale_dtype))
+ 
+@@ -318,9 +356,19 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
+ 
+         # 4. Final RMSNorm
+         off_final_norm = pad64(out)
+-        final_norm = read_tensor_f32(sf, hdr, data_offset, "model.norm.weight")
++        final_norm = st.get("model.norm.weight")
+         assert final_norm.shape == (dim,)
+         out.write(final_norm.astype("<f4").tobytes())
++
++        # 5. Separate LM head for untied models (Qwen3-8B and larger)
++        off_lm_head = 0
++        if not tie_emb:
++            off_lm_head = pad64(out)
++            lmh = st.get("lm_head.weight")
++            assert lmh.shape == (vocab_size, dim), f"Unexpected lm_head shape {lmh.shape}"
++            print(f"Quantizing lm_head {lmh.shape} -> Q8_0 (untied)...")
++            out.write(quantize_matrix_q8_0_row_split(lmh, scale_dtype=scale_dtype))
++            del lmh
+         file_size = pad64(out)
+ 
+         # Write 128-byte header
+@@ -328,7 +376,7 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
+         eos_1 = 151645  # <|im_end|>
+         eos_2 = 151643  # <|endoftext|>
+         header = struct.pack(
+-            "<4sIIIIIIIIIffIIIIQQQQQQ16s",
++            "<4sIIIIIIIIIffIIIIQQQQQQQ8s",
+             MAGIC,
+             version,
+             dim,
+@@ -351,12 +399,14 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
+             layer_stride,
+             off_final_norm,
+             file_size,
+-            b"\x00" * 16,
++            off_lm_head,
++            b"\x00" * 8,
+         )
+         assert len(header) == HEADER_SIZE
+         out.seek(0)
+         out.write(header)
+ 
++    st.close()
+     dt = time.time() - t0
+     print(f"\nExport complete: {out_path}")
+     print(f"  Format       : .asmbin v{version} (scale_dtype={scale_dtype}, flags=0x{flags:x})")
+@@ -365,6 +415,8 @@ def export_model(model_dir: str, out_path: str, max_seq_len: int = 4096, scale_d
+     print(f"  off_embed    : {off_embed:,}")
+     print(f"  off_layers   : {off_layers:,} (stride={layer_stride:,} x {n_layers})")
+     print(f"  off_final_nrm: {off_final_norm:,}")
++    if off_lm_head:
++        print(f"  off_lm_head  : {off_lm_head:,} (untied)")
+     print(f"  Elapsed      : {dt:.2f} s")
+ 
+ 
+diff --git a/scripts/verify_ref.py b/scripts/verify_ref.py
+index 0f1af5d..51f763d 100644
+--- a/scripts/verify_ref.py
++++ b/scripts/verify_ref.py
+@@ -33,6 +33,7 @@ class AsmBinModel:
+         self.buf = memoryview(self._mm)
+ 
+         hdr = struct.unpack_from("<4sIIIIIIIIIffIIIIQQQQQQ", self.buf, 0)
++        self.off_lm_head = struct.unpack_from("<Q", self.buf, 112)[0]
+         assert hdr[0] == b"ASML", f"Bad magic: {hdr[0]}"
+         assert hdr[1] in (1, 2), f"Bad version: {hdr[1]}"
+         (
+@@ -69,7 +70,7 @@ class AsmBinModel:
+ 
+     def close(self):
+         self.layers.clear()
+-        for attr in ("emb_q", "emb_s", "final_norm", "byte_to_tok", "tok_offsets", "ht", "ht_keys", "ht_merged", "ht_rank"):
++        for attr in ("lm_q", "lm_s", "emb_q", "emb_s", "final_norm", "byte_to_tok", "tok_offsets", "ht", "ht_keys", "ht_merged", "ht_rank"):
+             if hasattr(self, attr):
+                 delattr(self, attr)
+         self.buf.release()
+@@ -106,6 +107,11 @@ class AsmBinModel:
+ 
+     def _load_weights(self):
+         self.emb_q, self.emb_s = self._view_q8_0(self.off_embed, self.vocab_size, self.dim)
++        if self.flags & 1:  # tied
++            self.lm_q, self.lm_s = self.emb_q, self.emb_s
++        else:
++            assert self.off_lm_head, "untied model without off_lm_head"
++            self.lm_q, self.lm_s = self._view_q8_0(self.off_lm_head, self.vocab_size, self.dim)
+         self.final_norm = np.frombuffer(self.buf, dtype="<f4", count=self.dim, offset=self.off_final_norm)
+         self.layers = []
+         for l in range(self.n_layers):
+@@ -271,7 +277,7 @@ class AsmBinModel:
+         if not compute_logits:
+             return None
+         x = self.rmsnorm(x, self.final_norm, self.rms_norm_eps)
+-        return self.matvec_q8_f32(self.emb_q, self.emb_s, x)
++        return self.matvec_q8_f32(self.lm_q, self.lm_s, x)
+ 
+     def generate_greedy(self, prompt_ids: list[int], max_new_tokens: int = 64):
+         max_len = len(prompt_ids) + max_new_tokens + 4
+diff --git a/shared/constants.inc b/shared/constants.inc
+index 4bf5401..0dcc937 100644
+--- a/shared/constants.inc
++++ b/shared/constants.inc
+@@ -70,6 +70,7 @@
+ %define HDR_LAYER_STRIDE    88
+ %define HDR_OFF_FINAL_NORM  96
+ %define HDR_FILE_SIZE       104
++%define HDR_OFF_LM_HEAD     112         ; uint64, used only when HDR_FLAG_TIED_EMB is clear
+ 
+ ; --- Tokenizer Section Header Offsets (relative to base + off_tokenizer) ---
+ %define TOKH_OFF_B2T        0
+@@ -156,4 +157,5 @@
+ %define CTX_BUF_PROBS       360
+ %define CTX_FP16_SCALES     368         ; uint32: 0 = v1 fp32 scales, 1 = v2 fp16 scales
+ %define CTX_SCALE_SHIFT     372         ; uint32: 3 = fp32 (K>>3), 4 = fp16 (K>>4)
++%define CTX_LM_HEAD_PTR     376         ; Q8_0 [vocab, dim]: = CTX_EMB_PTR when tied
+ %define CTX_SIZE            384
+diff --git a/shared/transformer.asm b/shared/transformer.asm
+index ca37711..9e535ce 100644
+--- a/shared/transformer.asm
++++ b/shared/transformer.asm
+@@ -209,6 +209,17 @@ model_init:
+     add     rax, r15
+     mov     [rbx + CTX_FINAL_NORM_PTR], rax
+ 
++    ; LM head: tied -> embeddings; untied -> separate Q8_0 [vocab, dim] at HDR_OFF_LM_HEAD
++    mov     rax, [rbx + CTX_EMB_PTR]
++    test    dword [r15 + HDR_FLAGS], HDR_FLAG_TIED_EMB
++    jnz     .lm_head_ok
++    mov     rax, [r15 + HDR_OFF_LM_HEAD]
++    test    rax, rax
++    jz      .err_bad_hdr
++    add     rax, r15
++.lm_head_ok:
++    mov     [rbx + CTX_LM_HEAD_PTR], rax
++
+     ; Compute single anonymous mmap arena size for all activation buffers + KV cache
+     ; First pass: compute exact aligned offsets (stored temporarily as relative offsets!)
+     xor     rbp, rbp                    ; running offset = 0
+@@ -809,7 +820,7 @@ transformer_forward:
+     cmp     qword [rsp + 8], 0
+     je      .done
+ 
+-    ; 4. Final RMSNorm + tied LM-head projection -> buf_logits
++    ; 4. Final RMSNorm + LM-head projection (tied or separate) -> buf_logits
+     mov     rdi, [rbx + CTX_BUF_X]
+     mov     rsi, [rbx + CTX_BUF_X]
+     mov     rdx, [rbx + CTX_FINAL_NORM_PTR]
+@@ -817,7 +828,7 @@ transformer_forward:
+     vmovss  xmm0, [rbx + CTX_RMS_EPS]
+     call    rmsnorm_avx2
+ 
+-    mov     rdi, [rbx + CTX_EMB_PTR]    ; tied embeddings!
++    mov     rdi, [rbx + CTX_LM_HEAD_PTR]
+     mov     rsi, [rbx + CTX_BUF_X]
+     mov     rdx, [rbx + CTX_BUF_LOGITS]
+     mov     rcx, [rbx + CTX_VOCAB_SIZE]

@@ -7,6 +7,7 @@ step() { printf '\n=== %s\n' "$*"; }
 
 step "setup.sh"
 cp -r /work/src /tmp/src
+cp /work/patches/llm-asm-bigmem.patch /tmp/src/
 apt-get update -qq && apt-get install -y -qq procps >/dev/null
 bash /tmp/src/setup.sh /tmp/src
 
@@ -18,7 +19,7 @@ p = pm.PRESETS["qwen/qwen3-0.6b"]
 pm.download(f"https://huggingface.co/{p['repo']}/resolve/{p['rev']}/tokenizer.json", "/tmp/tokenizer.json",
             None, p["sha"]["tokenizer.json"])
 EOF
-python3 /work/tests/make_tiny_qwen3.py "/tmp/my models/tiny qwen3" /tmp/tokenizer.json
+python3 /work/tests/make_tiny_qwen3.py "/tmp/my models/tiny qwen3" /tmp/tokenizer.json --untied
 
 step "prepare_model --local (folder, 2 shards)"
 python3 /opt/asm-llm/bin/prepare_model.py --local "/tmp/my models/tiny qwen3" --result /tmp/r.json
@@ -29,7 +30,16 @@ python3 /opt/asm-llm/bin/prepare_model.py --local "/tmp/my models/tiny qwen3" --
 python3 /opt/asm-llm/bin/prepare_model.py --local "$MODEL" --result /tmp/r3.json | grep -q "using"
 echo ok
 
-step "bridge + QEMU (TCG)"
+python3 - "$MODEL" <<'EOF'
+import os, sys
+assert os.path.getsize(sys.argv[1]) % (2 << 20) == 0, "not padded to 2 MiB"
+print("padded to 2 MiB: ok")
+EOF
+step "setup.sh again: idempotent, patch already applied"
+bash /tmp/src/setup.sh /tmp/src | grep -v "applying" >/dev/null
+grep -q "model_addr" /opt/asm-llm/llm.asm/02-baremetal-os/kernel.asm && echo "patched kernel source: ok"
+
+step "bridge + QEMU (TCG), model as pc-dimm"
 python3 -u /opt/asm-llm/bin/bridge.py --model "$MODEL" --kernel /opt/asm-llm/llm.asm/build/asm-llm-os.elf \
   --port 8099 --accel tcg --smp 2 --ctx 256 --max-tokens 12 >/tmp/bridge.log 2>&1 &
 BR=$!
@@ -40,6 +50,8 @@ for i in $(seq 1 300); do
 done
 cat /tmp/bridge.log
 curl -s localhost:8099/health; echo
+grep -q "pc-dimm" /tmp/bridge.log || { echo "E2E FAIL: bridge did not use pc-dimm"; exit 1; }
+grep -q "@ 0x0000000100000000" /tmp/bridge.log || { echo "E2E FAIL: model not found above 4 GiB"; exit 1; }
 [[ $st == ready ]] || { echo "E2E FAIL: OS did not boot"; exit 1; }
 
 step "chat completion (non-stream)"

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Prepare /opt/asm-llm inside WSL2 (runs as root, idempotent):
-# packages, llm.asm at a pinned commit, the 25 KB kernel, CPU/KVM checks.
+# packages, llm.asm at a pinned commit + our big-memory patch, the ~25 KB kernel, CPU/KVM checks.
 set -euo pipefail
 
 BASE=/opt/asm-llm
 LLM_REPO=https://github.com/alesha-pro/llm.asm
 LLM_REV=${LLM_REV:-47808f68ed9b05a24227f76ba24b1d344a3e7870}
-SRC_DIR=${1:?usage: setup.sh <dir with bridge.py and prepare_model.py>}
+SRC_DIR=${1:?usage: setup.sh <dir with bridge.py, prepare_model.py, llm-asm-bigmem.patch>}
+PATCH=$SRC_DIR/llm-asm-bigmem.patch
 
 say() { printf '\033[36m[setup]\033[0m %s\n' "$*"; }
 die() { printf '\033[31m[setup] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -37,11 +38,20 @@ if [[ ! -d $BASE/llm.asm/.git ]]; then
   git init -q "$BASE/llm.asm"
   git -C "$BASE/llm.asm" remote add origin "$LLM_REPO"
 fi
-if [[ $(git -C "$BASE/llm.asm" rev-parse -q --verify HEAD 2>/dev/null) != "$LLM_REV" ]]; then
-  say "fetching llm.asm @ ${LLM_REV:0:10}"
-  git -C "$BASE/llm.asm" fetch -q --depth 1 origin "$LLM_REV"
-  git -C "$BASE/llm.asm" checkout -q -f FETCH_HEAD
-  rm -rf "$BASE/llm.asm/build"
+# The patch (tr strips CRLF that Windows tools may add) lifts the 4 GiB limit: 128 GiB identity map,
+# model as a pc-dimm above RAM, untied lm_head, sharded safetensors export.
+WANT="$LLM_REV $(tr -d '\r' <"$PATCH" | sha256sum | cut -c1-16)"
+STAMP=$BASE/llm.asm/.asm-llm-magnitude-patch
+if [[ ! -f $STAMP || $(cat "$STAMP") != "$WANT" ]]; then
+  if [[ $(git -C "$BASE/llm.asm" rev-parse -q --verify HEAD 2>/dev/null) != "$LLM_REV" ]]; then
+    say "fetching llm.asm @ ${LLM_REV:0:10}"
+    git -C "$BASE/llm.asm" fetch -q --depth 1 origin "$LLM_REV"
+  fi
+  git -C "$BASE/llm.asm" checkout -q -f "$LLM_REV" 2>/dev/null || git -C "$BASE/llm.asm" checkout -q -f FETCH_HEAD
+  git -C "$BASE/llm.asm" clean -qfdx -e models
+  say "applying big-memory patch (models up to 64 GiB)"
+  tr -d '\r' <"$PATCH" | git -C "$BASE/llm.asm" apply --whitespace=nowarn - || die "patch does not apply"
+  echo "$WANT" >"$STAMP"
 fi
 
 # --- kernel

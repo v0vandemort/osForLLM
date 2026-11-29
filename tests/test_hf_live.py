@@ -28,7 +28,8 @@ def expect_fail(name, repo, needle):
             fails += 1
 
 
-expect_fail("Qwen3-4B rejected before weights", "Qwen/Qwen3-4B", "вмещает максимум")
+expect_fail("MoE repo rejected before weights", "Qwen/Qwen3-30B-A3B", "только обычный Qwen3")
+expect_fail("pre-quantized repo rejected before weights", "Qwen/Qwen3-8B-FP8", "уже квантованы")
 expect_fail("GGUF-only repo rejected", "Qwen/Qwen3-0.6B-GGUF", "GGUF")
 expect_fail("Llama repo rejected", "HuggingFaceTB/SmolLM2-135M", "только обычный Qwen3")
 expect_fail("missing repo -> 404 message", "Qwen/definitely-not-a-repo-xyz", "не найдены")

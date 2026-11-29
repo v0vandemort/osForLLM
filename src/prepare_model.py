@@ -5,11 +5,12 @@ Sources (pick one):
   --local PATH         an existing .asmbin file, or a Hugging Face model folder
                        (config.json + tokenizer.json + *.safetensors) that gets exported
   --hf REPO            download from Hugging Face (or a mirror via --endpoint / HF_ENDPOINT)
-                       and export. Qwen/Qwen3-0.6B and Qwen/Qwen3-1.7B use pinned,
-                       SHA-256 verified revisions; any other repo must be a dense Qwen3.
+                       and export. Qwen/Qwen3-0.6B and Qwen/Qwen3-1.7B use pinned revisions with
+                       built-in SHA-256; other repos are verified against the LFS SHA-256 the Hub reports.
 
 Writes {"model": "/abs/path.asmbin", "label": "..."} to --result.
-Only Qwen3 dense models up to ~1.7B fit: the kernel identity-maps 0..4 GiB of RAM.
+Dense Qwen3 (tied or untied embeddings, e.g. 0.6B .. 32B) with a Q8_0 .asmbin up to 64 GiB.
+The result is padded to a 2 MiB multiple: QEMU maps it zero-copy as a pc-dimm above guest RAM.
 """
 import argparse
 import hashlib
@@ -25,7 +26,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-MAX_ASMBIN = 2_900 * (1 << 20)   # + KV cache must stay under ~3.4 GiB of guest RAM
+MAX_ASMBIN = 64 << 30           # kernel identity map is 128 GiB: guest RAM + model must fit
+DIMM_ALIGN = 2 << 20            # QEMU memory-backend-file / pc-dimm size granularity
 
 PRESETS = {  # from llm.asm scripts/ci_fetch_model.sh
     "qwen/qwen3-0.6b": {
@@ -61,10 +63,25 @@ def check_asmbin(path):
     if len(h) < 128 or h[:4] != b"ASML":
         raise Fail(f"{path}: это не .asmbin (нет сигнатуры ASML)")
     version, dim, _hid, n_layers = struct.unpack_from("<IIII", h, 4)
+    flags = struct.unpack_from("<I", h, 60)[0]
+    hdr_size, off_lm = struct.unpack_from("<QQ", h, 104)
     size = os.path.getsize(path)
-    if size > MAX_ASMBIN:
-        raise Fail(f"{path}: {size >> 20} МиБ, слишком большая для bare-metal ОС (максимум ~{MAX_ASMBIN >> 20} МиБ)")
-    return f"v{version}, dim={dim}, layers={n_layers}, {size >> 20} MiB"
+    if hdr_size > size:
+        raise Fail(f"{path}: файл обрезан ({size} из {hdr_size} байт)")
+    if not flags & 1 and not off_lm:
+        raise Fail(f"{path}: модель с раздельными эмбеддингами, но без lm_head: экспортируй её заново")
+    if hdr_size > MAX_ASMBIN:
+        raise Fail(f"{path}: {hdr_size >> 20} МиБ, больше предела {MAX_ASMBIN >> 30} ГиБ")
+    tied = "tied" if flags & 1 else "untied"
+    return f"v{version}, dim={dim}, layers={n_layers}, {tied}, {hdr_size >> 20} MiB"
+
+
+def pad_to_dimm(path):
+    """Append zeros up to a 2 MiB multiple (the kernel reads the real size from the header)."""
+    size = os.path.getsize(path)
+    if size % DIMM_ALIGN:
+        with open(path, "ab") as f:
+            f.write(b"\0" * (DIMM_ALIGN - size % DIMM_ALIGN))
 
 
 def check_config(cfg, where):
@@ -72,9 +89,9 @@ def check_config(cfg, where):
     if cfg.get("model_type") != "qwen3" or (arch and "Qwen3ForCausalLM" not in arch):
         raise Fail(f"{where}: model_type={cfg.get('model_type')!r}, architectures={arch}. "
                    "llm.asm поддерживает только обычный Qwen3 (Qwen3ForCausalLM)")
-    if not cfg.get("tie_word_embeddings", True):
-        raise Fail(f"{where}: tie_word_embeddings=false, а экспортёр llm.asm умеет только общие "
-                   "эмбеддинги (как у Qwen3 0.6B / 1.7B)")
+    if cfg.get("quantization_config"):
+        q = cfg["quantization_config"].get("quant_method", "?")
+        raise Fail(f"{where}: веса уже квантованы ({q}). Нужен оригинальный репозиторий в BF16/FP16")
     d, ff, L = cfg["hidden_size"], cfg["intermediate_size"], cfg["num_hidden_layers"]
     hd = cfg.get("head_dim") or d // cfg["num_attention_heads"]
     q, kv = cfg["num_attention_heads"] * hd, cfg["num_key_value_heads"] * hd
@@ -82,8 +99,8 @@ def check_config(cfg, where):
     params = emb + L * (d * (q + 2 * kv) + q * d + 3 * d * ff)
     est = int(params * 1.0625)               # Q8_0 with fp16 block scales
     if est > MAX_ASMBIN:
-        raise Fail(f"{where}: ~{params / 1e9:.1f}B параметров -> ~{est >> 20} МиБ .asmbin; "
-                   f"bare-metal ОС вмещает максимум ~{MAX_ASMBIN >> 20} МиБ (Qwen3 0.6B или 1.7B)")
+        raise Fail(f"{where}: ~{params / 1e9:.1f}B параметров -> ~{est >> 30} ГиБ .asmbin; "
+                   f"предел {MAX_ASMBIN >> 30} ГиБ (самая большая подходящая: Qwen3-32B, ~35 ГиБ)")
     return params
 
 
@@ -101,6 +118,14 @@ def check_dir(d):
         params = check_config(json.load(f), d)
     if "model.safetensors" in shards:
         shards = ["model.safetensors"]
+    idx = os.path.join(d, "model.safetensors.index.json")
+    if os.path.isfile(idx) and shards != ["model.safetensors"]:
+        with open(idx) as f:
+            want = sorted(set(json.load(f)["weight_map"].values()))
+        miss = [w for w in want if w not in shards]
+        if miss:
+            raise Fail(f"{d}: не хватает шардов {miss[:3]}{'...' if len(miss) > 3 else ''}")
+        shards = want
     return shards, params
 
 
@@ -109,31 +134,28 @@ def free_mib(path):
 
 
 # --------------------------------------------------------------------------- export
-def export(llm_dir, src_dir, shards, out):
-    work = None
+def export(llm_dir, src_dir, out):
+    """Q8_0 export with the (patched) llm.asm exporter, which reads HF shards directly."""
     exporter = os.path.join(llm_dir, "scripts", "export_weights.py")
+    tmp = out + ".tmp"
+    say(f"конвертирую в {out} (Q8_0, fp16): от минут для 0.6B до часа для 32B")
     try:
-        if shards != ["model.safetensors"]:
-            work = out + ".merge"
-            os.makedirs(work, exist_ok=True)
-            for f in ("config.json", "tokenizer.json"):
-                shutil.copyfile(os.path.join(src_dir, f), os.path.join(work, f))
-            say(f"merging {len(shards)} safetensors shards")
-            subprocess.run([sys.executable, os.path.join(llm_dir, "scripts", "merge_safetensors.py"),
-                            os.path.join(work, "model.safetensors"),
-                            *[os.path.join(src_dir, s) for s in shards]], check=True)
-            src_dir = work
-        say(f"конвертирую в {out} (Q8_0, fp16), займёт несколько минут")
-        tmp = out + ".tmp"
         subprocess.run([sys.executable, exporter, "--model-dir", src_dir, "--out", tmp,
                         "--scale-dtype", "fp16"], check=True, cwd=llm_dir)
+        pad_to_dimm(tmp)
         os.replace(tmp, out)
     except subprocess.CalledProcessError as e:
         raise Fail(f"конвертация не удалась (код {e.returncode}), подробности выше") from e
     finally:
-        if work:
-            shutil.rmtree(work, ignore_errors=True)
+        if os.path.exists(tmp):
+            os.remove(tmp)
     say("ready:", check_asmbin(out))
+
+
+def need_disk(models_dir, mib, what):
+    free = free_mib(models_dir)
+    if free < mib + 1024:
+        raise Fail(f"мало места на диске WSL для {what}: нужно ~{mib >> 10} ГиБ, свободно {free >> 10} ГиБ")
 
 
 def from_local(path, llm_dir, models_dir):
@@ -145,8 +167,26 @@ def from_local(path, llm_dir, models_dir):
         if path.lower().endswith((".json", ".safetensors")):
             path = os.path.dirname(path)
         else:
-            say("using", path, "-", check_asmbin(path))
-            return path, os.path.basename(path)
+            info = check_asmbin(path)
+            inside = os.path.abspath(path).startswith(os.path.abspath(models_dir) + os.sep)
+            if inside and os.path.getsize(path) % DIMM_ALIGN == 0:
+                say("using", path, "-", info)
+                return path, os.path.basename(path)
+            # copy into WSL's own disk: mmap from /mnt/c is slow, and QEMU needs a 2 MiB multiple
+            base = os.path.basename(path)
+            out = os.path.join(models_dir, slug(base[:-len(".asmbin")] if base.endswith(".asmbin") else base) + ".asmbin")
+            st = os.stat(path)
+            if os.path.isfile(out) and os.path.getmtime(out) >= st.st_mtime and \
+                    os.path.getsize(out) >= st.st_size and os.path.getsize(out) % DIMM_ALIGN == 0:
+                say("already copied:", out)
+            else:
+                need_disk(models_dir, st.st_size >> 20, "копии модели")
+                say(f"копирую {path} -> {out} ({st.st_size >> 20} МиБ)")
+                shutil.copyfile(path, out + ".tmp")
+                pad_to_dimm(out + ".tmp")
+                os.replace(out + ".tmp", out)
+            say("using", out, "-", info)
+            return out, base
     if not os.path.isdir(path):
         raise Fail(f"не найдено: {path}")
     shards, params = check_dir(path)
@@ -155,9 +195,8 @@ def from_local(path, llm_dir, models_dir):
     if os.path.isfile(out) and os.path.getmtime(out) > newest:
         say("already exported:", out, "-", check_asmbin(out))
     else:
-        if free_mib(models_dir) < params * 1.1 / (1 << 20) + 512:
-            raise Fail(f"мало места на диске WSL ({models_dir})")
-        export(llm_dir, path, shards, out)
+        need_disk(models_dir, int(params * 1.07) >> 20, "результата конвертации")
+        export(llm_dir, path, out)
     return out, f"{os.path.basename(path)} (local, {params / 1e9:.2f}B)"
 
 
@@ -279,16 +318,15 @@ def from_hf(repo, rev, endpoint, token, llm_dir, models_dir, keep):
         with open(os.path.join(dl, "config.json")) as f:
             params = check_config(json.load(f), repo)       # reject big/foreign models before weights
         want = sum(v or 0 for v in sizes.values()) or params * 2
-        if free_mib(models_dir) < (want + params * 1.1) / (1 << 20) + 512:
-            raise Fail(f"мало места на диске WSL ({models_dir}): нужно ~{int((want + params * 1.1)) >> 20} МиБ")
+        need_disk(models_dir, int(want + params * 1.07) >> 20, "загрузки и конвертации")
         for f in files[1:]:
             download(url(f), os.path.join(dl, f), token, shas.get(f), sizes.get(f))
     except Fail:
         raise
     except Exception as e:
         raise hf_error(e, repo) from e
-    shards, _ = check_dir(dl)
-    export(llm_dir, dl, shards, out)
+    check_dir(dl)
+    export(llm_dir, dl, out)
     if not keep:
         shutil.rmtree(dl, ignore_errors=True)
     return out, label

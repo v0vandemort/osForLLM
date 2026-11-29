@@ -145,20 +145,24 @@ if (-not $Source -and -not $Reconfigure -and $saved) {
 if (-not $Model) {
   if (-not $Source) {
     Write-Host ''
-    Write-Host 'Откуда взять модель?' -ForegroundColor White
-    Write-Host '  [1] Маркет Hugging Face: Qwen3-0.6B  (рекомендуется; ~1.5 ГБ, проверка SHA-256)'
-    Write-Host '  [2] Маркет Hugging Face: Qwen3-1.7B  (умнее и медленнее; ~4 ГБ, нужно ~3.5 ГБ RAM в WSL)'
-    Write-Host '  [3] Маркет Hugging Face: свой репозиторий (owner/name, архитектура Qwen3, safetensors)'
-    Write-Host '  [4] Локально: уже скачанная модель (.asmbin или папка с safetensors)'
+    Write-Host 'Откуда взять модель? (ОС считает только на CPU; размер = файл Q8_0 = нужная RAM)' -ForegroundColor White
+    Write-Host '  Маркет Hugging Face:                    файл    скачать  RAM в WSL'
+    Write-Host '  [1] Qwen3-0.6B  (рекомендуется)         0.6 ГБ  1.5 ГБ   от 2 ГБ'
+    Write-Host '  [2] Qwen3-1.7B                          1.8 ГБ  4 ГБ     от 5 ГБ'
+    Write-Host '  [3] Qwen3-4B                            4.3 ГБ  8 ГБ     от 6 ГБ'
+    Write-Host '  [4] Qwen3-8B                            8.7 ГБ  16 ГБ    от 11 ГБ'
+    Write-Host '  [5] Qwen3-14B                           16 ГБ   30 ГБ    от 18 ГБ'
+    Write-Host '  [6] Qwen3-32B  (медленно на CPU)        35 ГБ   66 ГБ    от 38 ГБ'
+    Write-Host '  [7] свой репозиторий owner/name (обычный Qwen3 в safetensors, до 64 ГБ)'
+    Write-Host '  Локально:'
+    Write-Host '  [8] уже скачанная модель (.asmbin или папка с safetensors)'
     $choice = (Read-Host 'Номер [1]').Trim()
-    switch ($choice) {
-      ''  { $Source = 'hf'; $Repo = 'Qwen/Qwen3-0.6B' }
-      '1' { $Source = 'hf'; $Repo = 'Qwen/Qwen3-0.6B' }
-      '2' { $Source = 'hf'; $Repo = 'Qwen/Qwen3-1.7B' }
-      '3' { $Source = 'hf'; $Repo = (Read-Host 'Репозиторий, например Qwen/Qwen3-0.6B').Trim() }
-      '4' { $Source = 'local' }
-      default { Die "нет такого варианта: $choice" }
-    }
+    $presets = @{ '' = 'Qwen/Qwen3-0.6B'; '1' = 'Qwen/Qwen3-0.6B'; '2' = 'Qwen/Qwen3-1.7B'; '3' = 'Qwen/Qwen3-4B'
+                  '4' = 'Qwen/Qwen3-8B'; '5' = 'Qwen/Qwen3-14B'; '6' = 'Qwen/Qwen3-32B' }
+    if ($presets.ContainsKey($choice)) { $Source = 'hf'; $Repo = $presets[$choice] }
+    elseif ($choice -eq '7') { $Source = 'hf'; $Repo = (Read-Host 'Репозиторий, например Qwen/Qwen3-8B').Trim() }
+    elseif ($choice -eq '8') { $Source = 'local' }
+    else { Die "нет такого варианта: $choice" }
   }
   if ($Source -eq 'hf') {
     if (-not $Repo) { $Repo = 'Qwen/Qwen3-0.6B' }
@@ -194,6 +198,57 @@ if (-not $Model) {
 
 [IO.File]::WriteAllText($StateFile, (@{ distro = $Distro; model = $Model; label = $Label } | ConvertTo-Json),
   (New-Object Text.UTF8Encoding $false))
+
+# ------------------------------------------------------------------ WSL memory for big models
+# Weights are mapped from the page cache, so WSL needs RAM for the whole file plus the KV cache.
+function Set-WslMemory([int]$gb) {
+  $path = Join-Path $env:USERPROFILE '.wslconfig'
+  $lines = @()
+  if (Test-Path $path) {
+    $lines = @(Get-Content $path -Encoding UTF8)
+    if (-not (Test-Path "$path.bak-asmllm")) { Copy-Item $path "$path.bak-asmllm" }
+  }
+  $out = New-Object System.Collections.Generic.List[string]
+  $inWsl2 = $false; $done = $false; $hasSection = $false
+  foreach ($l in $lines) {
+    if ($l -match '^\s*\[(.+)\]\s*$') {
+      if ($inWsl2 -and -not $done) { $out.Add("memory=${gb}GB"); $done = $true }
+      $inWsl2 = ($Matches[1].Trim() -ieq 'wsl2'); if ($inWsl2) { $hasSection = $true }
+      $out.Add($l); continue
+    }
+    if ($inWsl2 -and $l -match '^\s*memory\s*=') { if (-not $done) { $out.Add("memory=${gb}GB"); $done = $true }; continue }
+    $out.Add($l)
+  }
+  if ($inWsl2 -and -not $done) { $out.Add("memory=${gb}GB"); $done = $true }
+  if (-not $hasSection) { $out.Add('[wsl2]'); $out.Add("memory=${gb}GB") }
+  [IO.File]::WriteAllText($path, (($out -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding $false))
+}
+
+$modelMiB = [int64](((W stat -c %s $Model) | Select-Object -First 1)) / 1MB
+$wslMiB = [int64](((W awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo) | Select-Object -First 1))
+$needMiB = [int64]($modelMiB + 2560)
+if ($wslMiB -lt $needMiB) {
+  $hostGB = [int][math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
+  $wantGB = [int][math]::Ceiling($needMiB / 1024) + 2
+  $maxGB = $hostGB - 4
+  Write-Host ''
+  Warn ("Модели нужно ~{0} ГБ RAM в WSL, а у WSL сейчас {1} ГБ (по умолчанию Windows даёт WSL половину памяти)." -f [math]::Ceiling($needMiB / 1024), [math]::Round($wslMiB / 1024))
+  if ($wantGB -gt $maxGB) {
+    Warn "На компьютере $hostGB ГБ: модель не помещается в память целиком, веса будут читаться с диска на каждом токене (очень медленно). Лучше выбрать модель поменьше (-Reconfigure)."
+  } else {
+    $ans = (Read-Host "Разрешить WSL использовать $wantGB ГБ? Запишу memory=${wantGB}GB в %USERPROFILE%\.wslconfig (копия .bak-asmllm) и выполню 'wsl --shutdown': остановятся все дистрибутивы WSL и Docker Desktop [Y/n]").Trim()
+    if ($ans -eq '' -or $ans -match '^[yYдД]') {
+      Set-WslMemory $wantGB
+      $ErrorActionPreference = 'Continue'; & wsl.exe --shutdown; $ErrorActionPreference = 'Stop'
+      Start-Sleep -Seconds 3
+      W true | Out-Null
+      $wslMiB = [int64](((W awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo) | Select-Object -First 1))
+      Say ("WSL теперь видит {0} ГБ" -f [math]::Round($wslMiB / 1024))
+    } else {
+      Warn 'Оставляю как есть: модель будет частично читаться с диска, это сильно медленнее.'
+    }
+  }
+}
 
 # ------------------------------------------------------------------ Magnitude
 function Test-Port([int]$p) {

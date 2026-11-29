@@ -38,7 +38,10 @@ CHAT_TAG = b"[chat]"
 CTX_FULL = b"[chat] context full"
 LINE_MAX = 1000          # kernel LINE_BUF_SIZE is 1024
 MIB = 1 << 20
-LOWMEM_LIMIT_MIB = 3400  # kernel identity-maps 0..4 GiB; QEMU pc keeps RAM below 3.5 GiB
+GIB = 1 << 30
+MAP_LIMIT = 128 * GIB    # patched kernel identity-maps 0..128 GiB (MAP_GIB in os_constants.inc)
+DIMM_ALIGN = 2 * MIB     # the .asmbin is mapped as a QEMU pc-dimm: size must be a 2 MiB multiple
+MAX_SMP = 64             # OS_MAX_CPUS
 
 
 def log(*a):
@@ -72,21 +75,39 @@ def mem_available_mib():
     return 0
 
 
+def dimm_base(ram_mib):
+    """Guest-physical address where QEMU 'pc' puts the first pc-dimm (above RAM, 1 GiB aligned).
+    The kernel finds the model by scanning 1 GiB steps, so this is only used for the fit check."""
+    ram = ram_mib * MIB
+    above_4g = ram - 3 * GIB if ram >= 0xE0000000 else 0     # pc: 3 GiB below 4G once RAM >= 3.5 GiB
+    return 4 * GIB + -(-above_4g // GIB) * GIB
+
+
 def plan_vm(hdr, want_ctx, want_ram_mib=0, avail=None):
-    """Pick ctx and guest RAM. The kernel's KV cache is fp32 K+V for every layer."""
+    """Pick ctx and guest RAM. The weights do not live in guest RAM: QEMU maps the file as a pc-dimm
+    (page cache, zero-copy). Guest RAM holds the kernel's fp32 KV cache + activations.
+    Returns (ctx, ram_mib, dimm_mib, warning)."""
     kv_per_tok = hdr["n_layers"] * hdr["n_kv_heads"] * hdr["head_dim"] * 2 * 4
     ctx = min(want_ctx, hdr["max_seq_len"] or want_ctx)
     avail = mem_available_mib() if avail is None else avail
+    dimm = -(-hdr["file_size"] // DIMM_ALIGN) * DIMM_ALIGN
     while True:
-        need = (hdr["file_size"] + kv_per_tok * ctx) // MIB + 192
-        ram = max(need, want_ram_mib, 512)
-        if ram <= LOWMEM_LIMIT_MIB and (avail == 0 or ram <= avail - 256):
-            return ctx, ram
+        ram = max((kv_per_tok * ctx) // MIB + 256, want_ram_mib, 512)
+        end = dimm_base(ram) + dimm
+        if end > MAP_LIMIT:
+            raise RuntimeError(f"model {dimm >> 20} MiB + guest RAM {ram} MiB do not fit the 128 GiB kernel map")
+        if avail == 0 or ram <= avail - 256:
+            break
         if ctx <= 256:
             raise RuntimeError(
-                f"model needs ~{need} MiB of guest RAM; available in WSL: {avail} MiB "
-                f"(hard limit {LOWMEM_LIMIT_MIB} MiB). Close programs or raise [wsl2] memory= in .wslconfig")
+                f"KV cache needs ~{ram} MiB of RAM, WSL has {avail} MiB free. "
+                "Close programs or raise [wsl2] memory= in %USERPROFILE%\\.wslconfig")
         ctx //= 2
+    warning = ""
+    if avail and avail - ram < dimm // MIB:
+        warning = (f"model {dimm >> 20} MiB does not fit in free WSL RAM ({avail - ram} MiB after the KV cache): "
+                   "weights will be re-read from disk on every token, very slow. Raise [wsl2] memory=")
+    return ctx, ram, dimm // MIB, warning
 
 
 # --------------------------------------------------------------------------- OS process
@@ -108,17 +129,27 @@ class AsmOS:
             self.info = {"accel": "fake", "ctx": a.ctx, "max_tokens": a.max_tokens}
             return [sys.executable, a.fake]
         hdr = read_header(a.model)
-        ctx, ram = plan_vm(hdr, a.ctx, a.ram)
+        if os.path.getsize(a.model) % DIMM_ALIGN:
+            raise RuntimeError(f"{a.model}: size is not a 2 MiB multiple; prepare it with prepare_model.py")
+        ctx, ram, dimm_mib, warning = plan_vm(hdr, a.ctx, a.ram)
         kvm = a.accel != "tcg" and os.access("/dev/kvm", os.R_OK | os.W_OK)
         if a.accel == "kvm" and not kvm:
             raise RuntimeError("/dev/kvm is not available (nested virtualization is off)")
-        smp = a.smp or min(os.cpu_count() or 1, 16)
+        smp = a.smp or min(os.cpu_count() or 1, MAX_SMP)
         accel = ["-accel", "kvm", "-cpu", "host"] if kvm else ["-accel", "tcg,thread=multi", "-cpu", "max"]
         self.info = {"accel": "kvm" if kvm else "tcg (no KVM, slow)", "ram_mib": ram, "ctx": ctx,
                      "smp": smp, "model": a.model, "model_mib": hdr["file_size"] // MIB,
                      "layers": hdr["n_layers"], "dim": hdr["dim"], "max_tokens": a.max_tokens}
-        return [a.qemu, "-machine", "pc", *accel, "-m", f"{ram}M", "-smp", str(smp),
-                "-kernel", a.kernel, "-initrd", a.model,
+        if warning:
+            self.info["warning"] = warning
+            log("WARNING:", warning)
+        # weights: the file itself becomes guest memory above RAM (read-only, private, zero-copy);
+        # the kernel finds it by scanning 1 GiB-aligned addresses for the ASML magic
+        return [a.qemu, "-machine", "pc", *accel, "-smp", str(smp),
+                "-m", f"{ram}M,slots=1,maxmem={ram + dimm_mib}M",
+                "-object", f"memory-backend-file,id=model,mem-path={a.model},size={dimm_mib}M,share=off,readonly=on",
+                "-device", "pc-dimm,id=model0,memdev=model",
+                "-kernel", a.kernel,
                 "-append", f"max_tokens={a.max_tokens} ctx={ctx} think=0",
                 "-display", "none", "-serial", "stdio", "-monitor", "none", "-no-reboot"]
 
@@ -449,7 +480,7 @@ def main():
     ap.add_argument("--model-id", default="qwen3-asm")
     ap.add_argument("--ctx", type=int, default=2048)
     ap.add_argument("--ram", type=int, default=0, help="guest RAM in MiB (0 = auto)")
-    ap.add_argument("--smp", type=int, default=0, help="vCPUs (0 = all, at most 16)")
+    ap.add_argument("--smp", type=int, default=0, help="vCPUs (0 = all, at most 64)")
     ap.add_argument("--accel", choices=["auto", "kvm", "tcg"], default="auto")
     ap.add_argument("--max-tokens", type=int, default=512)
     ap.add_argument("--boot-timeout", type=float, default=900)

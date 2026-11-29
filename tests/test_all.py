@@ -136,11 +136,15 @@ def test_bridge():
     check("SIGTERM -> graceful stop (kills the OS)", "[bridge] stopping" in err, err[-300:])
 
 
-def write_asmbin(path, layers=28, kv=8, hd=128, seq=4096, size=643_469_504):
+def write_asmbin(path, layers=28, kv=8, hd=128, seq=4096, size=643_469_504, tied=True, off_lm=0, pad=True):
     h = bytearray(128)
     h[:4] = b"ASML"
     struct.pack_into("<IIIIIIII", h, 4, 2, 1024, 3072, layers, 16, kv, hd, 151936)
     struct.pack_into("<I", h, 36, seq)
+    struct.pack_into("<I", h, 60, 7 if tied else 6)
+    struct.pack_into("<QQ", h, 104, size, off_lm)
+    if pad:
+        size += -size % (2 << 20)
     with open(path, "wb") as f:
         f.write(h)
         f.truncate(size)
@@ -152,16 +156,43 @@ def test_units():
         write_asmbin(p)
         hdr = bridge.read_header(p)
         check("read_header", hdr["n_layers"] == 28 and hdr["n_kv_heads"] == 8 and hdr["max_seq_len"] == 4096, hdr)
-        ctx, ram = bridge.plan_vm(hdr, 2048, avail=8000)
-        check("plan_vm 0.6B ctx2048 ~ 1.25 GiB", ctx == 2048 and 1200 <= ram <= 1400, (ctx, ram))
-        ctx, ram = bridge.plan_vm(hdr, 2048, avail=1400)
-        check("plan_vm shrinks ctx on low RAM", ctx < 2048 and ram <= 1400 - 256, (ctx, ram))
+        ctx, ram, dimm, warn = bridge.plan_vm(hdr, 2048, avail=8000)
+        check("plan_vm 0.6B: ctx 2048, RAM = KV only (~700 MiB), model as 2 MiB-aligned dimm",
+              ctx == 2048 and 650 <= ram <= 760 and dimm % 2 == 0 and dimm >= 614 and not warn, (ctx, ram, dimm, warn))
+        ctx, ram, dimm, warn = bridge.plan_vm(hdr, 2048, avail=900)
+        check("plan_vm shrinks ctx on low RAM", ctx < 2048 and ram <= 900 - 256, (ctx, ram))
+        check("plan_vm warns when weights do not fit page cache", bool(warn), warn)
         try:
-            bridge.plan_vm(hdr, 2048, avail=900)
+            bridge.plan_vm(hdr, 2048, avail=600)
             check("plan_vm fails when nothing fits", False)
         except RuntimeError:
             check("plan_vm fails when nothing fits", True)
+        big = dict(hdr, n_layers=64, file_size=35 << 30)          # ~Qwen3-32B
+        ctx, ram, dimm, warn = bridge.plan_vm(big, 2048, avail=48000)
+        check("plan_vm 32B: 1 GiB KV, no warning with 48 GiB", ctx == 2048 and 1200 <= ram <= 1400 and not warn,
+              (ctx, ram, dimm, warn))
+        check("dimm_base: small RAM -> 4 GiB, 8 GiB RAM -> 9 GiB",
+              bridge.dimm_base(1024) == 4 << 30 and bridge.dimm_base(8192) == 9 << 30,
+              (bridge.dimm_base(1024), bridge.dimm_base(8192)))
+        try:
+            bridge.plan_vm(dict(hdr, file_size=130 << 30), 2048, avail=0)
+            check("plan_vm rejects > 128 GiB map", False)
+        except RuntimeError:
+            check("plan_vm rejects > 128 GiB map", True)
         check("prepare: asmbin accepted", "layers=28" in prepare_model.check_asmbin(p))
+        u = os.path.join(d, "u.asmbin")
+        write_asmbin(u, tied=False, off_lm=1 << 20)
+        check("prepare: untied asmbin accepted", "untied" in prepare_model.check_asmbin(u))
+        for name, kw in (("untied without lm_head", dict(tied=False)), ("truncated", dict(size=1 << 30, pad=False))):
+            b = os.path.join(d, "b.asmbin")
+            write_asmbin(b, **kw)
+            if name == "truncated":
+                os.truncate(b, 1 << 20)
+            try:
+                prepare_model.check_asmbin(b)
+                check(f"prepare: {name} rejected", False)
+            except prepare_model.Fail:
+                check(f"prepare: {name} rejected", True)
         bad = os.path.join(d, "x.asmbin")
         open(bad, "wb").write(b"GGUF" + b"\0" * 200)
         try:
@@ -169,17 +200,29 @@ def test_units():
             check("prepare: non-asmbin rejected", False)
         except prepare_model.Fail:
             check("prepare: non-asmbin rejected", True)
+        pp = os.path.join(d, "pad.bin")
+        open(pp, "wb").write(b"x" * 5_000_000)
+        prepare_model.pad_to_dimm(pp)
+        check("pad_to_dimm -> 2 MiB multiple", os.path.getsize(pp) == 6 << 20, os.path.getsize(pp))
 
     q06 = {"model_type": "qwen3", "architectures": ["Qwen3ForCausalLM"], "hidden_size": 1024,
            "intermediate_size": 3072, "num_hidden_layers": 28, "num_attention_heads": 16,
            "num_key_value_heads": 8, "head_dim": 128, "vocab_size": 151936, "tie_word_embeddings": True}
     q17 = dict(q06, hidden_size=2048, intermediate_size=6144)
     q4 = dict(q06, hidden_size=2560, intermediate_size=9728, num_hidden_layers=36, num_attention_heads=32)
+    q32 = dict(q06, hidden_size=5120, intermediate_size=25600, num_hidden_layers=64, num_attention_heads=64,
+               tie_word_embeddings=False)
     n06 = prepare_model.check_config(q06, "0.6B")
     check("config 0.6B ~0.6B params", 0.55e9 < n06 < 0.65e9, n06)
     n17 = prepare_model.check_config(q17, "1.7B")
     check("config 1.7B accepted", 1.6e9 < n17 < 2.1e9, n17)
-    for name, cfg in (("4B", q4), ("llama", dict(q06, model_type="llama", architectures=["LlamaForCausalLM"])),
+    n4 = prepare_model.check_config(q4, "4B")
+    check("config 4B accepted", 3.9e9 < n4 < 4.1e9, n4)
+    n32 = prepare_model.check_config(q32, "32B")
+    check("config 32B (untied) accepted, ~32.8B", 32.5e9 < n32 < 33.0e9, n32)
+    huge = dict(q32, num_hidden_layers=140)
+    for name, cfg in (("huge >64 GiB", huge), ("quantized FP8", dict(q06, quantization_config={"quant_method": "fp8"})),
+                      ("llama", dict(q06, model_type="llama", architectures=["LlamaForCausalLM"])),
                       ("moe", dict(q06, model_type="qwen3_moe", architectures=["Qwen3MoeForCausalLM"]))):
         try:
             prepare_model.check_config(cfg, name)

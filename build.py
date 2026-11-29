@@ -5,14 +5,15 @@ import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SRC, DIST = os.path.join(HERE, "src"), os.path.join(HERE, "dist")
-EMBED = ["setup.sh", "bridge.py", "prepare_model.py"]
+EMBED = {"setup.sh": "src/setup.sh", "bridge.py": "src/bridge.py", "prepare_model.py": "src/prepare_model.py",
+         "llm-asm-bigmem.patch": "patches/llm-asm-bigmem.patch"}
 
 
 def main():
     tpl = open(os.path.join(SRC, "asm-llm-magnitude.template.ps1"), encoding="utf-8").read()
     lines = ["$Files = [ordered]@{"]
-    for name in EMBED:
-        data = open(os.path.join(SRC, name), "rb").read().replace(b"\r\n", b"\n")
+    for name, rel in EMBED.items():
+        data = open(os.path.join(HERE, rel), "rb").read().replace(b"\r\n", b"\n")
         lines.append(f"  '{name}' = '{base64.b64encode(data).decode()}'")
     lines.append("}")
     marker = "# __EMBEDDED_FILES__"
