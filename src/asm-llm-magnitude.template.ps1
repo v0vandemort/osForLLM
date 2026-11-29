@@ -385,7 +385,7 @@ if ($SmokeTest) {
     W pkill -f "$Remote/bin/bridge.py" | Out-Null
     Start-Sleep -Seconds 2
     if (-not $bridge.HasExited) { try { $bridge.Kill() } catch { } }
-    if (Test-Path $log) { Write-Host '--- bridge log (tail) ---'; Get-Content $log -Tail 40 | ForEach-Object { Write-Host $_ } }
+    if (Test-Path $log) { Write-Host '--- bridge log (tail) ---'; Get-Content $log -Tail 80 -Encoding UTF8 | ForEach-Object { Write-Host $_ } }
   }
   if ($ok) { Say 'САМОПРОВЕРКА ПРОЙДЕНА'; exit 0 }
   Write-Host '[asm-llm] САМОПРОВЕРКА НЕ ПРОЙДЕНА' -ForegroundColor Red

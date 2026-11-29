@@ -121,6 +121,7 @@ class AsmOS:
         self.state = "stopped"
         self.error = ""
         self.info = {}
+        self.kvm_failed = ""     # set when QEMU+KVM dies before the OS banner: retry with TCG
 
     # ---- low level
     def _cmd(self):
@@ -132,7 +133,7 @@ class AsmOS:
         if os.path.getsize(a.model) % DIMM_ALIGN:
             raise RuntimeError(f"{a.model}: size is not a 2 MiB multiple; prepare it with prepare_model.py")
         ctx, ram, dimm_mib, warning = plan_vm(hdr, a.ctx, a.ram)
-        kvm = a.accel != "tcg" and os.access("/dev/kvm", os.R_OK | os.W_OK)
+        kvm = a.accel != "tcg" and not self.kvm_failed and os.access("/dev/kvm", os.R_OK | os.W_OK)
         if a.accel == "kvm" and not kvm:
             raise RuntimeError("/dev/kvm is not available (nested virtualization is off)")
         smp = a.smp or min(os.cpu_count() or 1, MAX_SMP)
@@ -203,14 +204,27 @@ class AsmOS:
             log("start:", " ".join(cmd))
             log("vm:", json.dumps(self.info, ensure_ascii=False))
             t0 = time.monotonic()
-            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
-            banner = self._read_until(PROMPT, self.args.boot_timeout)
+            # QEMU's own errors (stderr) go into the same stream as the serial console
+            self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, bufsize=0)
+            try:
+                banner = self._read_until(PROMPT, self.args.boot_timeout)
+            except RuntimeError as e:
+                early = b"asm-llm OS" not in self.buf and "OS exited" in str(e)
+                if self.info.get("accel") == "kvm" and self.args.accel == "auto" and early:
+                    self.kvm_failed = str(e).split("Last output:", 1)[-1].strip()[:400] or str(e)
+                    log("WARNING: QEMU with KVM failed before the OS started, retrying without KVM (slow):",
+                        self.kvm_failed)
+                    return self.boot()
+                raise
             self.info["boot_s"] = round(time.monotonic() - t0, 2)
             for line in banner.decode("utf-8", "replace").splitlines():
                 if line.strip():
                     log("os:", line.rstrip())
             self.history = []
             self.state = "ready"
+            if self.kvm_failed:
+                self.info["warning"] = "KVM failed, running in software emulation: " + self.kvm_failed
             log(f"READY in {self.info['boot_s']} s")
         except Exception as e:
             self.state, self.error = "error", str(e)
