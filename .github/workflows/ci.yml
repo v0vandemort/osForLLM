@@ -80,7 +80,7 @@ jobs:
         run: |
           foreach ($f in 'smoke1.log', 'smoke2.log') {
             if (-not (Test-Path $f)) { continue }
-            $t = (Get-Content $f -Tail 120) -join "`n"
+            $t = (Get-Content $f -Tail 120 -Encoding UTF8) -join "`n"
             $t = $t.Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
             Write-Output "::warning title=$f tail::$t"
           }

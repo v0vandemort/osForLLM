@@ -77,10 +77,25 @@ function Get-Distros {
 # native stderr must not become a terminating error in Windows PowerShell 5.1
 function W { $ErrorActionPreference = 'Continue'; & wsl.exe -d $script:Distro -u root --exec @args }
 
+# First output line of a WSL command. Collect everything first: piping a native command into
+# Select-Object -First 1 stops it early in PowerShell 5.1 and leaves a bogus non-zero $LASTEXITCODE.
+function W1 {
+  $out = @(W @args)
+  $script:W1Code = $LASTEXITCODE
+  foreach ($l in $out) { $t = "$l".Trim(); if ($t) { return $t } }
+  return ''
+}
+
 function ToWsl([string]$winPath) {
-  $p = (W wslpath -a $winPath | Select-Object -First 1)
-  if ($LASTEXITCODE -ne 0 -or -not $p) { Die "не удалось перевести путь в WSL: $winPath" }
-  return $p.Trim()
+  $p = W1 wslpath -a $winPath
+  if ($script:W1Code -eq 0 -and $p -like '/*') { return $p }
+  # fallback for local drives with the default automount root
+  if ($winPath -match '^([A-Za-z]):\\(.*)$') {
+    $guess = '/mnt/' + $Matches[1].ToLower() + '/' + ($Matches[2] -replace '\\', '/')
+    W test -e $guess | Out-Null
+    if ($LASTEXITCODE -eq 0) { return $guess }
+  }
+  Die "не удалось перевести путь в WSL: $winPath (wslpath: '$p', код $script:W1Code)"
 }
 
 if (-not $Distro) { $Distro = StateValue 'distro' }
@@ -115,7 +130,7 @@ if ($probe.ExitCode -ne 0) {
   Die "дистрибутив $Distro не запускается (код $($probe.ExitCode)). Открой его один раз из меню Пуск (создай пользователя), закрой и повтори."
 }
 Say 'WSL отвечает'
-$kernel = (W uname -r | Select-Object -First 1)
+$kernel = W1 uname -r
 if ($kernel -notmatch 'WSL2|microsoft-standard') {
   Say "$Distro работает в WSL1, перевожу в WSL2 (несколько минут)"
   $ErrorActionPreference = 'Continue'
@@ -236,8 +251,8 @@ function Set-WslMemory([int]$gb) {
   [IO.File]::WriteAllText($path, (($out -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding $false))
 }
 
-$modelMiB = [int64](((W stat -c %s $Model) | Select-Object -First 1)) / 1MB
-$wslMiB = [int64](((W awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo) | Select-Object -First 1))
+$modelMiB = [int64](W1 stat -c %s $Model) / 1MB
+$wslMiB = [int64](W1 awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
 $needMiB = [int64]($modelMiB + 2560)
 if ($wslMiB -lt $needMiB) {
   $hostGB = [int][math]::Floor((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)
@@ -254,7 +269,7 @@ if ($wslMiB -lt $needMiB) {
       $ErrorActionPreference = 'Continue'; & wsl.exe --shutdown; $ErrorActionPreference = 'Stop'
       Start-Sleep -Seconds 3
       W true | Out-Null
-      $wslMiB = [int64](((W awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo) | Select-Object -First 1))
+      $wslMiB = [int64](W1 awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
       Say ("WSL теперь видит {0} ГБ" -f [math]::Round($wslMiB / 1024))
     } else {
       Warn 'Оставляю как есть: модель будет частично читаться с диска, это сильно медленнее.'
