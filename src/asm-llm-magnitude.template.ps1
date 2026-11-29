@@ -92,7 +92,7 @@ function ToWsl([string]$winPath) {
   # fallback for local drives with the default automount root
   if ($winPath -match '^([A-Za-z]):\\(.*)$') {
     $guess = '/mnt/' + $Matches[1].ToLower() + '/' + ($Matches[2] -replace '\\', '/')
-    W test -e $guess | Out-Null
+    W test -d ($guess -replace '/[^/]*$', '') | Out-Null    # the file itself may not exist yet
     if ($LASTEXITCODE -eq 0) { return $guess }
   }
   Die "не удалось перевести путь в WSL: $winPath (wslpath: '$p', код $script:W1Code)"
