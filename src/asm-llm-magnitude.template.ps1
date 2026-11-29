@@ -1,0 +1,289 @@
+<#
+.SYNOPSIS
+  Одна команда: bare-metal ОС llm.asm (Qwen3 на чистом ассемблере) в QEMU внутри WSL2,
+  OpenAI-мост к её serial-консоли и подключение к Magnitude.
+
+.DESCRIPTION
+  1. Проверяет/ставит WSL2 Ubuntu, внутри: nasm, qemu, сборка ядра llm.asm (25 КБ).
+  2. Модель на выбор: маркет Hugging Face (пресеты или свой репозиторий) или локальные файлы
+     (.asmbin или папка с safetensors). Выбор запоминается.
+  3. Прописывает провайдера в %USERPROFILE%\.magnitude\config.json и запускает Magnitude.
+  4. Запускает мост в этом окне. Ctrl+C останавливает ОС и мост.
+
+.EXAMPLE
+  powershell -ExecutionPolicy Bypass -File .\asm-llm-magnitude.ps1
+.EXAMPLE
+  .\asm-llm-magnitude.ps1 -Source hf -Repo Qwen/Qwen3-1.7B
+.EXAMPLE
+  .\asm-llm-magnitude.ps1 -Source local -Path D:\models\Qwen3-0.6B
+.EXAMPLE
+  .\asm-llm-magnitude.ps1 -Reconfigure        # выбрать модель заново
+#>
+[CmdletBinding()]
+param(
+  [ValidateSet('local', 'hf')][string]$Source = '',
+  [string]$Path = '',
+  [string]$Repo = '',
+  [string]$Revision = 'main',
+  [string]$HfEndpoint = '',
+  [string]$HfToken = '',
+  [int]$Port = 8099,
+  [int]$Ctx = 2048,
+  [int]$MaxTokens = 512,
+  [string]$Distro = '',
+  [switch]$Reconfigure,
+  [switch]$NoMagnitude
+)
+
+$ErrorActionPreference = 'Stop'
+$env:WSL_UTF8 = '1'
+try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {}
+
+$App = Join-Path $env:LOCALAPPDATA 'asm-llm-magnitude'
+$StateFile = Join-Path $App 'state.json'
+$Remote = '/opt/asm-llm'
+$ModelId = 'qwen3-asm'
+New-Item -ItemType Directory -Force -Path $App | Out-Null
+
+function Say([string]$m)  { Write-Host "[asm-llm] $m" -ForegroundColor Cyan }
+function Warn([string]$m) { Write-Host "[asm-llm] $m" -ForegroundColor Yellow }
+function Die([string]$m)  { Write-Host "[asm-llm] ОШИБКА: $m" -ForegroundColor Red; exit 1 }
+
+# ------------------------------------------------------------------ embedded Linux-side files
+# __EMBEDDED_FILES__
+foreach ($name in $Files.Keys) {
+  [IO.File]::WriteAllBytes((Join-Path $App $name), [Convert]::FromBase64String($Files[$name]))
+}
+
+# ------------------------------------------------------------------ state
+$St = $null
+if (Test-Path $StateFile) {
+  try { $St = Get-Content $StateFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $St = $null }
+}
+function StateValue([string]$k) { if ($St -and ($St.PSObject.Properties.Name -contains $k)) { return $St.$k }; return '' }
+
+# ------------------------------------------------------------------ WSL2
+if (-not (Get-Command wsl.exe -ErrorAction SilentlyContinue)) { Die 'wsl.exe не найден. Нужна Windows 10 2004+ или Windows 11.' }
+
+function Get-Distros {
+  $ErrorActionPreference = 'Continue'
+  $out = & wsl.exe -l -q 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $out) { return @() }
+  return @($out | ForEach-Object { ($_ -replace "`0", '').Trim() } | Where-Object { $_ })
+}
+
+# native stderr must not become a terminating error in Windows PowerShell 5.1
+function W { $ErrorActionPreference = 'Continue'; & wsl.exe -d $script:Distro -u root --exec @args }
+
+function ToWsl([string]$winPath) {
+  $p = (W wslpath -a $winPath | Select-Object -First 1)
+  if ($LASTEXITCODE -ne 0 -or -not $p) { Die "не удалось перевести путь в WSL: $winPath" }
+  return $p.Trim()
+}
+
+if (-not $Distro) { $Distro = StateValue 'distro' }
+$distros = Get-Distros
+if ($Distro -and ($distros -notcontains $Distro)) { $Distro = '' }
+if (-not $Distro) { $Distro = $distros | Where-Object { $_ -match '^Ubuntu' } | Select-Object -First 1 }
+if (-not $Distro) {
+  Say 'Ubuntu в WSL не найдена. Ставлю Ubuntu-24.04 (Windows спросит права администратора).'
+  $ErrorActionPreference = 'Continue'
+  & wsl.exe --install -d Ubuntu-24.04 --no-launch
+  $ErrorActionPreference = 'Stop'
+  if ($LASTEXITCODE -ne 0) { Die 'wsl --install не прошёл. Открой терминал от имени администратора и повтори команду.' }
+  if ((Get-Distros) -notcontains 'Ubuntu-24.04') {
+    Warn 'WSL установлен, нужна перезагрузка. Перезагрузи компьютер и запусти эту же команду ещё раз.'
+    exit 3
+  }
+  $Distro = 'Ubuntu-24.04'
+}
+Say "WSL: $Distro"
+
+W true | Out-Null
+if ($LASTEXITCODE -ne 0) {
+  Die "дистрибутив $Distro не запускается. Открой его один раз из меню Пуск (создай пользователя), закрой и повтори."
+}
+$kernel = (W uname -r | Select-Object -First 1)
+if ($kernel -notmatch 'WSL2|microsoft-standard') {
+  Say "$Distro работает в WSL1, перевожу в WSL2 (несколько минут)"
+  $ErrorActionPreference = 'Continue'
+  & wsl.exe --set-version $Distro 2
+  $ErrorActionPreference = 'Stop'
+  if ($LASTEXITCODE -ne 0) { Die "не удалось перевести $Distro в WSL2. Включи виртуализацию в BIOS и компонент 'Платформа виртуальной машины'." }
+}
+
+$AppL = ToWsl $App
+W bash "$AppL/setup.sh" $AppL
+if ($LASTEXITCODE -ne 0) { Die 'подготовка WSL не удалась (подробности выше).' }
+
+# ------------------------------------------------------------------ model: market or local
+function Pick-LocalModel {
+  Write-Host ''
+  Write-Host 'Выбери файл модели в окне: .asmbin, или config.json / *.safetensors внутри папки модели Hugging Face.'
+  try {
+    Add-Type -AssemblyName System.Windows.Forms
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title = 'Модель: .asmbin или файл из папки Hugging Face (config.json / *.safetensors)'
+    $dlg.Filter = 'Модель (*.asmbin;config.json;*.safetensors)|*.asmbin;config.json;*.safetensors|Все файлы (*.*)|*.*'
+    $dl = Join-Path $env:USERPROFILE 'Downloads'
+    if (Test-Path $dl) { $dlg.InitialDirectory = $dl }
+    $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true }
+    $ok = $dlg.ShowDialog($owner)
+    $owner.Dispose()
+    if ($ok -eq [System.Windows.Forms.DialogResult]::OK) { return $dlg.FileName }
+  } catch { }
+  return (Read-Host 'Путь к .asmbin или к папке модели').Trim().Trim('"')
+}
+
+$Model = ''; $Label = ''
+$saved = StateValue 'model'
+if (-not $Source -and -not $Reconfigure -and $saved) {
+  W test -f $saved | Out-Null
+  if ($LASTEXITCODE -eq 0) { $Model = $saved; $Label = StateValue 'label'; Say "Модель: $Label (сменить: -Reconfigure)" }
+}
+
+if (-not $Model) {
+  if (-not $Source) {
+    Write-Host ''
+    Write-Host 'Откуда взять модель?' -ForegroundColor White
+    Write-Host '  [1] Маркет Hugging Face: Qwen3-0.6B  (рекомендуется; ~1.5 ГБ, проверка SHA-256)'
+    Write-Host '  [2] Маркет Hugging Face: Qwen3-1.7B  (умнее и медленнее; ~4 ГБ, нужно ~3.5 ГБ RAM в WSL)'
+    Write-Host '  [3] Маркет Hugging Face: свой репозиторий (owner/name, архитектура Qwen3, safetensors)'
+    Write-Host '  [4] Локально: уже скачанная модель (.asmbin или папка с safetensors)'
+    $choice = (Read-Host 'Номер [1]').Trim()
+    switch ($choice) {
+      ''  { $Source = 'hf'; $Repo = 'Qwen/Qwen3-0.6B' }
+      '1' { $Source = 'hf'; $Repo = 'Qwen/Qwen3-0.6B' }
+      '2' { $Source = 'hf'; $Repo = 'Qwen/Qwen3-1.7B' }
+      '3' { $Source = 'hf'; $Repo = (Read-Host 'Репозиторий, например Qwen/Qwen3-0.6B').Trim() }
+      '4' { $Source = 'local' }
+      default { Die "нет такого варианта: $choice" }
+    }
+  }
+  if ($Source -eq 'hf') {
+    if (-not $Repo) { $Repo = 'Qwen/Qwen3-0.6B' }
+    $Repo = ($Repo -replace '^https?://[^/]+/', '').Trim('/')
+    if ($Repo -notmatch '^[\w.-]+/[\w.-]+$') { Die "репозиторий должен выглядеть как owner/name: $Repo" }
+    if (-not $HfToken -and $env:HF_TOKEN) { $HfToken = $env:HF_TOKEN }
+    if ($HfToken) {
+      $env:HF_TOKEN = $HfToken
+      $env:WSLENV = (@($env:WSLENV, 'HF_TOKEN/u') | Where-Object { $_ }) -join ':'
+    }
+  } else {
+    if (-not $Path) { $Path = Pick-LocalModel }
+    if (-not $Path) { Die 'модель не выбрана.' }
+    if ($Path -like '\\*') { Die 'сетевые пути не поддерживаются: скопируй модель на локальный диск.' }
+    if (-not (Test-Path -LiteralPath $Path)) { Die "не найдено: $Path" }
+    $Path = (Resolve-Path -LiteralPath $Path).ProviderPath
+  }
+
+  $result = Join-Path $App 'model-result.json'
+  Remove-Item $result -ErrorAction SilentlyContinue
+  $prep = @('python3', "$Remote/bin/prepare_model.py", '--result', (ToWsl $result))
+  if ($Source -eq 'hf') {
+    $prep += @('--hf', $Repo, '--revision', $Revision)
+    if ($HfEndpoint) { $prep += @('--endpoint', $HfEndpoint) }
+  } else {
+    $prep += @('--local', (ToWsl $Path))
+  }
+  W @prep
+  if ($LASTEXITCODE -ne 0 -or -not (Test-Path $result)) { Die 'модель не подготовлена (подробности выше).' }
+  $r = Get-Content $result -Raw -Encoding UTF8 | ConvertFrom-Json
+  $Model = $r.model; $Label = $r.label
+}
+
+[IO.File]::WriteAllText($StateFile, (@{ distro = $Distro; model = $Model; label = $Label } | ConvertTo-Json),
+  (New-Object Text.UTF8Encoding $false))
+
+# ------------------------------------------------------------------ Magnitude
+function Test-Port([int]$p) {
+  $c = New-Object Net.Sockets.TcpClient
+  try { return ($c.ConnectAsync('127.0.0.1', $p).Wait(400) -and $c.Connected) } catch { return $false } finally { $c.Close() }
+}
+
+function Find-Magnitude {
+  $cmd = Get-Command magnitude -ErrorAction SilentlyContinue
+  if ($cmd) { return $cmd.Source }
+  foreach ($p in @("$env:LOCALAPPDATA\Programs\Magnitude\resources\magnitude.exe",
+                   "$env:LOCALAPPDATA\Programs\Magnitude CLI\magnitude.exe")) {
+    if (Test-Path $p) { return $p }
+  }
+  return $null
+}
+
+$OpenUrl = "http://127.0.0.1:$Port/"
+if (-not $NoMagnitude) {
+  $mag = Find-Magnitude
+  if (-not $mag) {
+    Say 'Magnitude не установлен. Ставлю CLI с magnitude.dev (официальный установщик).'
+    # separate process: the installer may call exit, which would end this script
+    $p = Start-Process -FilePath powershell.exe -Wait -PassThru -NoNewWindow -ArgumentList @(
+      '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', 'irm https://magnitude.dev/install.ps1 | iex')
+    if ($p.ExitCode -ne 0) { Warn "установщик Magnitude завершился с кодом $($p.ExitCode)" }
+    $env:Path = [Environment]::GetEnvironmentVariable('Path', 'User') + ';' + [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $mag = Find-Magnitude
+  }
+
+  $cfgDir = Join-Path $env:USERPROFILE '.magnitude'
+  $cfgPath = Join-Path $cfgDir 'config.json'
+  New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+  $cfg = New-Object PSObject
+  if (Test-Path $cfgPath) {
+    $raw = Get-Content $cfgPath -Raw -Encoding UTF8
+    if ($raw -and $raw.Trim()) {
+      try { $cfg = $raw | ConvertFrom-Json } catch { Die "не читается $cfgPath (битый JSON). Исправь или удали файл." }
+    }
+    $bak = "$cfgPath.bak-asmllm"
+    if (-not (Test-Path $bak)) { Copy-Item $cfgPath $bak }
+  }
+  if (-not ($cfg.PSObject.Properties.Name -contains 'providers') -or -not $cfg.providers) {
+    $cfg | Add-Member -NotePropertyName providers -NotePropertyValue (New-Object PSObject) -Force
+  }
+  $provider = [ordered]@{
+    displayName = 'Bare-metal Qwen3 (llm.asm)'
+    connection  = [ordered]@{ baseUrl = "http://127.0.0.1:$Port/v1"; authentication = @{ type = 'none' } }
+    models      = @{ $ModelId = [ordered]@{ displayName = "$Label - asm OS"; contextWindow = $Ctx; maxOutputTokens = $MaxTokens } }
+  }
+  $cfg.providers | Add-Member -NotePropertyName asmllm -NotePropertyValue $provider -Force
+  [IO.File]::WriteAllText($cfgPath, ($cfg | ConvertTo-Json -Depth 32), (New-Object Text.UTF8Encoding $false))
+  Say "Magnitude: провайдер 'asmllm' записан в $cfgPath"
+
+  if ($mag) {
+    if (-not (Test-Port 10100)) {
+      Say 'запускаю magnitude serve (свёрнутое окно)'
+      Start-Process -FilePath $mag -ArgumentList 'serve' -WindowStyle Minimized
+    }
+    $OpenUrl = 'http://127.0.0.1:10100'
+  } else {
+    Warn 'Magnitude недоступен, открою встроенный чат моста.'
+  }
+}
+
+# ------------------------------------------------------------------ bridge (foreground)
+W pkill -f "$Remote/bin/bridge.py" | Out-Null
+W pkill -f 'asm-llm-os.elf' | Out-Null
+Start-Sleep -Milliseconds 300
+if (Test-Port $Port) { Die "порт $Port занят другой программой. Запусти с -Port 8100." }
+
+Start-Job -ArgumentList $Port, $OpenUrl -ScriptBlock {
+  param($port, $url)
+  for ($i = 0; $i -lt 900; $i++) {
+    try {
+      $h = Invoke-RestMethod "http://127.0.0.1:$port/health" -TimeoutSec 2
+      if ($h.state -eq 'ready') { Start-Process $url; return }
+    } catch { }
+    Start-Sleep -Seconds 2
+  }
+} | Out-Null
+
+Write-Host ''
+Say "Модель:   $Label"
+Say "API:      http://127.0.0.1:$Port/v1   (модель '$ModelId')"
+Say "Чат:      http://127.0.0.1:$Port/     (работает и без Magnitude)"
+if ($OpenUrl -like '*10100*') { Say "Magnitude: $OpenUrl -> в списке моделей выбери '$Label - asm OS'" }
+Say 'Браузер откроется сам, когда ОС загрузится. Остановить: Ctrl+C'
+Write-Host ''
+
+W python3 -u "$Remote/bin/bridge.py" --model $Model --kernel "$Remote/llm.asm/build/asm-llm-os.elf" `
+  --port $Port --ctx $Ctx --max-tokens $MaxTokens --model-id $ModelId
+Get-Job | Remove-Job -Force -ErrorAction SilentlyContinue
