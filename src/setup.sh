@@ -70,7 +70,8 @@ done
 chmod +x "$BASE"/bin/*.py
 
 # --- acceleration
-if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+# open() for real: in WSL2 without nested virtualization /dev/kvm exists but fails with ENODEV
+if python3 -c 'import os; os.close(os.open("/dev/kvm", os.O_RDWR))' 2>/dev/null; then
   say "KVM: available (fast)"
 else
   say "KVM: NOT available -> software emulation, roughly 20-50x slower."

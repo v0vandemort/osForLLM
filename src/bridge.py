@@ -64,6 +64,15 @@ def read_header(path):
     }
 
 
+def kvm_usable():
+    """/dev/kvm can exist and still fail to open (WSL2 without nested virtualization: ENODEV)."""
+    try:
+        os.close(os.open("/dev/kvm", os.O_RDWR))
+        return True
+    except OSError:
+        return False
+
+
 def mem_available_mib():
     try:
         with open("/proc/meminfo") as f:
@@ -133,7 +142,7 @@ class AsmOS:
         if os.path.getsize(a.model) % DIMM_ALIGN:
             raise RuntimeError(f"{a.model}: size is not a 2 MiB multiple; prepare it with prepare_model.py")
         ctx, ram, dimm_mib, warning = plan_vm(hdr, a.ctx, a.ram)
-        kvm = a.accel != "tcg" and not self.kvm_failed and os.access("/dev/kvm", os.R_OK | os.W_OK)
+        kvm = a.accel != "tcg" and not self.kvm_failed and kvm_usable()
         if a.accel == "kvm" and not kvm:
             raise RuntimeError("/dev/kvm is not available (nested virtualization is off)")
         smp = a.smp or min(os.cpu_count() or 1, MAX_SMP)
