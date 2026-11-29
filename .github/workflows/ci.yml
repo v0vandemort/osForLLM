@@ -54,11 +54,12 @@ jobs:
           distribution: Ubuntu-24.04
           wsl-version: 2
       - name: one-command run, self-check (Qwen3-0.6B from Hugging Face)
-        shell: powershell
+        shell: cmd
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File dist\asm-llm-magnitude.ps1 `
-            -Source hf -Repo Qwen/Qwen3-0.6B -Distro Ubuntu-24.04 -SmokeTest -Yes -Ctx 512 -MaxTokens 8
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -NoProfile -ExecutionPolicy Bypass -File dist\asm-llm-magnitude.ps1 -Source hf -Repo Qwen/Qwen3-0.6B -Distro Ubuntu-24.04 -SmokeTest -Yes -Ctx 512 -MaxTokens 8 > smoke1.log 2>&1
+          set RC=%ERRORLEVEL%
+          type smoke1.log
+          exit /b %RC%
       - name: Magnitude config written
         if: always()
         shell: powershell
@@ -66,7 +67,20 @@ jobs:
           Get-Content "$env:USERPROFILE\.magnitude\config.json" -ErrorAction SilentlyContinue
           Get-Command magnitude -ErrorAction SilentlyContinue
       - name: second run reuses everything (no prompts)
+        if: success()
+        shell: cmd
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File dist\asm-llm-magnitude.ps1 -SmokeTest -Yes -Ctx 512 -MaxTokens 8 > smoke2.log 2>&1
+          set RC=%ERRORLEVEL%
+          type smoke2.log
+          exit /b %RC%
+      - name: publish smoke log tail as an annotation
+        if: always()
         shell: powershell
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File dist\asm-llm-magnitude.ps1 -SmokeTest -Yes -Ctx 512 -MaxTokens 8
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($f in 'smoke1.log', 'smoke2.log') {
+            if (-not (Test-Path $f)) { continue }
+            $t = (Get-Content $f -Tail 120) -join "`n"
+            $t = $t.Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
+            Write-Output "::warning title=$f tail::$t"
+          }

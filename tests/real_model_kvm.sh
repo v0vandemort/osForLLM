@@ -44,6 +44,7 @@ echo "os     $OS"
 [[ -n $P1 && $P1 == "$OS" ]] || { echo "FAIL: bare-metal tokens differ from phase 1"; tail -30 /tmp/os.out; exit 1; }
 grep -q "@ 0x00000001" /tmp/os.out || { echo "FAIL: model not mapped above 4 GiB"; exit 1; }
 echo "PASS: bare-metal == phase 1, model above 4 GiB"
+echo "::notice title=$REPO bare-metal::$(grep -a 'Model :' /tmp/os.out | head -1 | tr -s ' ') | $(grep -a 'decode' /tmp/os.out | tail -1 | tr -s ' ')"
 
 step "bridge API under KVM"
 python3 -u "$BASE/bin/bridge.py" --model "$MODEL" --kernel "$BASE/llm.asm/build/asm-llm-os.elf" \
@@ -66,5 +67,6 @@ text = r["choices"][0]["message"]["content"]
 print("answer:", repr(text), "usage:", r["usage"])
 assert sys.argv[1].lower() in text.lower(), f"expected {sys.argv[1]!r} in the answer"
 print("PASS: API answer contains", sys.argv[1])
+print(f"::notice title=API answer::{text!r} ({r['usage'].get('completion_tokens')} tok, {r['usage'].get('decode_tok_s')} tok/s)")
 EOF
 rm -f "$MODEL"
